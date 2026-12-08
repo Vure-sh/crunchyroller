@@ -352,6 +352,30 @@ async function api(endpoint, payload = null) {
       };
     }
   } catch (netErr) {
+    return { success: false, error: netErr.message };
+  }
+}
+
+// Load stats
+async function loadStats() {
+  try {
+    const res = await api('/api/stats');
+    if (res.success && res.stats) {
+      document.getElementById('stat-episodes').textContent = res.stats.total_episodes;
+      document.getElementById('stat-size').textContent = `${res.stats.total_size_gb} GB`;
+      document.getElementById('stat-week').textContent = res.stats.this_week_downloads;
+    }
+  } catch (e) {
+    console.error('Failed to load stats:', e);
+  }
+}
+
+// Load stats on page load
+window.addEventListener('DOMContentLoaded', () => {
+  loadStats();
+});
+
+  } catch (netErr) {
     console.error(`[api] Network error calling ${endpoint}:`, netErr);
     return { success: false, error: netErr.message || 'Network error' };
   }

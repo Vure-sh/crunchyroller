@@ -1095,6 +1095,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._serve_video_file(file_path)
             return
 
+        elif path == "/api/stats":
+            # Statistics dashboard data
+            try:
+                dl_dir = STATE["config"].get("download_dir") or DEFAULT_DOWNLOAD_DIR
+                library = self._scan_library(dl_dir)
+                
+                # Calculate stats
+                total_episodes = len(library)
+                total_size_mb = sum(ep.get("size_mb", 0) for ep in library)
+                total_size_gb = round(total_size_mb / 1024, 2)
+                
+                # Get download history
+                history = QUEUE.get_history_list()
+                this_week_downloads = len([h for h in history if h.get("finished_at") and (time.time() - h["finished_at"]) < 7 * 24 * 3600])
+                
+                self._json({
+                    "success": True,
+                    "stats": {
+                        "total_episodes": total_episodes,
+                        "total_size_gb": total_size_gb,
+                        "this_week_downloads": this_week_downloads,
+                        "download_dir": dl_dir
+                    }
+                })
+            except Exception as e:
+                logger.error("Stats fetch failed: %s", e)
+                self._json({"success": False, "error": str(e)}, 500)
+            return
+
         elif path == "/api/search":
             query = parse_qs(parsed_url.query)
             q = query.get("q", [""])[0].strip()
