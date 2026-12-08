@@ -529,6 +529,12 @@
                 </svg>
                 <input type="text" id="catalog-filter-input" class="catalog-filter-input" placeholder="search animes..." oninput="filterCatalog(this.value)" autocomplete="off">
                 <button type="button" id="catalog-filter-clear" class="catalog-filter-clear" onclick="clearCatalogFilter()" style="display:none;" title="Clear filter">&times;</button>
+                <select id="catalog-quality-filter" class="catalog-filter-select" onchange="filterCatalogByQuality(this.value)">
+                  <option value="">All Quality</option>
+                  <option value="1080p">1080p+</option>
+                  <option value="720p">720p+</option>
+                  <option value="480p">480p+</option>
+                </select>
               </div>
             </div>
             <div class="catalog-actions">
