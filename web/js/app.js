@@ -375,12 +375,6 @@ window.addEventListener('DOMContentLoaded', () => {
   loadStats();
 });
 
-  } catch (netErr) {
-    console.error(`[api] Network error calling ${endpoint}:`, netErr);
-    return { success: false, error: netErr.message || 'Network error' };
-  }
-}
-
 // init app state on page load
 window.addEventListener('DOMContentLoaded', async () => {
   ddVideo = new CheckboxDropdown('dd-video', 'vq', VIDEO_OPTIONS, '1080p', () => saveCfg(), false);
