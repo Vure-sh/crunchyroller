@@ -1831,6 +1831,11 @@ function updateMultiAnimeTreeHeaders() {
         if (data.year || (lastSelectedSeries && lastSelectedSeries.year)) {
           bList.push(`<span class="res-badge">${data.year || lastSelectedSeries.year}</span>`);
         }
+        // Show available video qualities
+        if (data.available_qualities && data.available_qualities.length > 0) {
+          const qualities = data.available_qualities.join(', ');
+          bList.push(`<span class="res-badge" title="Available video qualities">${qualities}</span>`);
+        }
         badgesEl.innerHTML = bList.join('');
       }
 

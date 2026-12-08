@@ -788,6 +788,29 @@ def get_season_episodes(
     return episodes
 
 
+def get_available_qualities(
+    client: CrunchyrollHttpClient,
+    content_id: str,
+    audio_locale: str = "ja-JP",
+) -> List[str]:
+    """Fetch available video qualities for a content ID."""
+    try:
+        from .mpd import get_playback_stream
+        stream = get_playback_stream(client, content_id, audio_locale, "en-US")
+        if stream and stream.video_set:
+            qualities = []
+            for rep in stream.video_set.iterchildren():
+                if rep.tag.endswith("Representation"):
+                    height = rep.get("height")
+                    if height:
+                        qualities.append(f"{height}p")
+            # Deduplicate and sort
+            return sorted(set(qualities), key=lambda x: int(x.replace("p", "")), reverse=True)
+    except Exception as e:
+        logger.warning("Could not fetch qualities for %s: %s", content_id, e)
+    return ["1080p", "720p", "480p", "360p"]  # Fallback defaults
+
+
 def get_series(
     client: CrunchyrollHttpClient,
     series_id: str,
@@ -833,6 +856,15 @@ def get_series(
                 if poster:
                     break
 
+    # Fetch available qualities from first episode (if any)
+    available_qualities = ["1080p", "720p", "480p", "360p"]  # Default fallback
+    if all_episodes:
+        try:
+            first_ep_id = all_episodes[0].id
+            available_qualities = get_available_qualities(client, first_ep_id, audio_locale)
+        except Exception as e:
+            logger.debug("Could not fetch qualities for series %s: %s", series_id, e)
+
     return {
         "id": series_id,
         "title": series_meta.get("title", ""),
@@ -840,6 +872,7 @@ def get_series(
         "poster": poster,
         "seasons": seasons,
         "episodes": all_episodes,
+        "available_qualities": available_qualities,
     }
 
 
