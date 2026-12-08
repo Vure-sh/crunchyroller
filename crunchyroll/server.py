@@ -1435,6 +1435,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if kind == "episode":
                     info = get_episode_info(cl, cid)
                     sn_title = getattr(info.episode_metadata, "season_title", "") or f"Season {info.episode_metadata.season_number}"
+                    
+                    # Fetch available qualities for this episode
+                    available_qualities = ["1080p", "720p", "480p", "360p"]  # Default fallback
+                    try:
+                        from crunchyroll.api import get_available_qualities
+                        available_qualities = get_available_qualities(cl, cid, api_audio)
+                    except Exception as e:
+                        logger.debug("Could not fetch qualities for episode %s: %s", cid, e)
+                    
                     seasons = [{
                         "id": getattr(info.episode_metadata, "season_id", "") or f"sn-{info.episode_metadata.season_number}",
                         "season_number": info.episode_metadata.season_number,
