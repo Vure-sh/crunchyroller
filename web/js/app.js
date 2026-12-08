@@ -2680,6 +2680,20 @@ function updateProgressPanel(dl) {
   }
 
   document.getElementById('dl-speed').textContent = dl.speed || '';
+  
+  // Add ETA display
+  const etaEl = document.getElementById('dl-eta');
+  if (etaEl && dl.eta_seconds !== undefined && dl.eta_seconds > 0) {
+    const etaMinutes = Math.floor(dl.eta_seconds / 60);
+    const etaSeconds = Math.floor(dl.eta_seconds % 60);
+    if (etaMinutes > 0) {
+      etaEl.textContent = `${etaMinutes}m ${etaSeconds}s remaining`;
+    } else {
+      etaEl.textContent = `${etaSeconds}s remaining`;
+    }
+  } else if (etaEl) {
+    etaEl.textContent = '';
+  }
 
   const logBox = document.getElementById('log');
   if (dl.log && dl.log.length) {
