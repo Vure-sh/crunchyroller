@@ -249,7 +249,7 @@ main {
   border: none;
   border-top: 1px solid var(--border);
   border-radius: 0;
-  padding: 22px;
+  padding: 28px;
   transition: background 0.3s;
 }
 
@@ -274,29 +274,29 @@ main {
 .stats-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
-  gap: 12px;
-  margin-top: 12px;
+  gap: 16px;
+  margin-top: 16px;
 }
 
 .stat-item {
   text-align: center;
-  padding: 8px;
-  background: rgba(255, 255, 255, 0.03);
-  border-radius: 6px;
+  padding: 16px;
+  background: rgba(255, 255, 255, 0.04);
+  border-radius: 8px;
 }
 
 .stat-value {
-  font-size: 1.4rem;
+  font-size: 1.6rem;
   font-weight: 600;
   color: var(--white);
 }
 
 .stat-label {
-  font-size: 0.65rem;
+  font-size: 0.7rem;
   color: var(--dim);
   text-transform: uppercase;
   letter-spacing: 0.08em;
-  margin-top: 4px;
+  margin-top: 6px;
 }
 
 /* text inputs */
@@ -4950,3 +4950,24 @@ button.autodl-header-status:focus-visible {
   outline-offset: 3px;
   border-radius: 4px;
 }
+
+/* Responsive Design */
+@media (max-width: 1200px) {
+  .shell { max-width: 90%; }
+}
+
+@media (max-width: 768px) {
+  .shell { max-width: 95%; padding: 24px 16px 60px; }
+  .card { padding: 20px; }
+  .stats-grid { gap: 12px; }
+  .stat-item { padding: 12px; }
+  .stat-value { font-size: 1.3rem; }
+}
+
+@media (max-width: 480px) {
+  .shell { padding: 20px 12px 60px; }
+  .card { padding: 16px; }
+  .stats-grid { grid-template-columns: 1fr; gap: 8px; }
+  .stat-item { padding: 10px; }
+}
+
