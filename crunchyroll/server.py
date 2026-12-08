@@ -662,6 +662,138 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(403)
             self.end_headers()
 
+    def _scan_library(self, dl_dir: str) -> List[Dict[str, Any]]:
+        """Scan download directory for anime/episodes."""
+        library = []
+        if not os.path.exists(dl_dir):
+            return library
+
+        for root, dirs, files in os.walk(dl_dir):
+            # Skip hidden/temp directories
+            dirs[:] = [d for d in dirs if not d.startswith('.') and d != '.cr_partials']
+
+            for f in files:
+                if f.endswith('.mkv') or f.endswith('.mp4'):
+                    full_path = os.path.join(root, f)
+                    rel_path = os.path.relpath(full_path, dl_dir)
+
+                    # Extract series name from path
+                    parts = rel_path.split(os.sep)
+                    series_name = parts[0] if len(parts) > 0 else "Unknown"
+                    season = ""
+                    episode = ""
+
+                    # Try to parse season/episode from filename
+                    match = re.search(r'S(\d+)E(\d+)', f, re.IGNORECASE)
+                    if match:
+                        season = f"Season {match.group(1)}"
+                        episode = f"Episode {match.group(2)}"
+                    elif 'Season' in f:
+                        season_match = re.search(r'Season\s*(\d+)', f, re.IGNORECASE)
+                        if season_match:
+                            season = f"Season {season_match.group(1)}"
+
+                    # Get file size
+                    try:
+                        size_mb = os.path.getsize(full_path) / (1024 * 1024)
+                    except:
+                        size_mb = 0
+
+                    # Get duration via ffprobe (optional, may be slow)
+                    duration = 0
+                    try:
+                        result = subprocess.run(
+                            ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+                             '-of', 'default=noprint_wrappers=1:nokey=1', full_path],
+                            capture_output=True, text=True, timeout=5
+                        )
+                        if result.returncode == 0:
+                            duration = float(result.stdout.strip())
+                    except:
+                        pass
+
+                    library.append({
+                        "title": series_name,
+                        "file": f,
+                        "path": rel_path.replace(os.sep, '/'),
+                        "season": season,
+                        "episode": episode,
+                        "size_mb": round(size_mb, 1),
+                        "duration": round(duration, 1),
+                        "stream_url": f"/api/stream/{rel_path.replace(os.sep, '/')}"
+                    })
+
+        return library
+
+    def _serve_video_file(self, file_path: str):
+        """Serve video file with HTTP range support for streaming."""
+        dl_dir = STATE["config"].get("download_dir") or DEFAULT_DOWNLOAD_DIR
+        full_path = os.path.normpath(os.path.join(dl_dir, file_path))
+
+        # Security: prevent directory traversal
+        if not full_path.startswith(dl_dir) or not os.path.exists(full_path):
+            self.send_error(404, "File not found")
+            return
+
+        if not os.path.isfile(full_path):
+            self.send_error(404, "Not a file")
+            return
+
+        file_size = os.path.getsize(full_path)
+        content_type = "video/mp4" if full_path.endswith('.mp4') else "video/x-matroska"
+
+        # Handle range requests for video seeking
+        range_header = self.headers.get('Range')
+        if range_header:
+            # Parse range header (e.g., "bytes=0-1023")
+            try:
+                range_match = re.match(r'bytes=(\d+)-(\d*)', range_header)
+                if range_match:
+                    start = int(range_match.group(1))
+                    end = int(range_match.group(2)) if range_match.group(2) else file_size - 1
+                    end = min(end, file_size - 1)
+                    content_length = end - start + 1
+
+                    self.send_response(206)  # Partial Content
+                    self.send_header('Content-Type', content_type)
+                    self.send_header('Content-Length', str(content_length))
+                    self.send_header('Content-Range', f'bytes {start}-{end}/{file_size}')
+                    self.send_header('Accept-Ranges', 'bytes')
+                    self.send_header('Cache-Control', 'no-cache')
+                    self.end_headers()
+
+                    # Stream the requested range
+                    with open(full_path, 'rb') as f:
+                        f.seek(start)
+                        remaining = content_length
+                        chunk_size = 1024 * 1024  # 1MB chunks
+                        while remaining > 0:
+                            chunk = f.read(min(chunk_size, remaining))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            remaining -= len(chunk)
+                    return
+            except Exception as e:
+                logger.error("Range request error: %s", e)
+
+        # Full file request
+        self.send_response(200)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(file_size))
+        self.send_header('Accept-Ranges', 'bytes')
+        self.send_header('Cache-Control', 'no-cache')
+        self.end_headers()
+
+        # Stream file in chunks
+        with open(full_path, 'rb') as f:
+            chunk_size = 1024 * 1024  # 1MB chunks
+            while True:
+                chunk = f.read(chunk_size)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+
     def do_GET(self):
         parsed_url = urlparse(self.path)
         path = parsed_url.path
@@ -943,6 +1075,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
             force = query.get("force", ["0"])[0] in ("1", "true", "True")
             stars = get_github_stars(force=force)
             self._json({"success": True, "stars": stars})
+            return
+
+        elif path == "/api/library":
+            # List downloaded anime/episodes for website browsing
+            try:
+                dl_dir = STATE["config"].get("download_dir") or DEFAULT_DOWNLOAD_DIR
+                library = self._scan_library(dl_dir)
+                self._json({"success": True, "library": library})
+            except Exception as e:
+                logger.error("Library scan failed: %s", e)
+                self._json({"success": False, "error": str(e)}, 500)
+            return
+
+        elif path.startswith("/api/stream/"):
+            # Stream video files with range support
+            from urllib.parse import unquote
+            file_path = unquote(path.replace("/api/stream/", ""))
+            self._serve_video_file(file_path)
             return
 
         elif path == "/api/search":

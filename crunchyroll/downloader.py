@@ -1894,8 +1894,8 @@ def download_episode(
         except Exception as exc:
             logger.debug("Could not fetch chapter markers: %s", exc)
 
-        # For standalone audio-only format or .m4a output, export companion subtitle files before muxing/cleanup
-        if (is_audio_only and audio_format == "standalone") or ext == ".m4a":
+        # For standalone audio format (.m4a + .ass), export companion subtitle files regardless of video mode
+        if audio_format == "standalone":
             for sub in sub_tracks:
                 if sub.file and os.path.exists(sub.file):
                     sub_ext = os.path.splitext(sub.file)[1] or ".ass"
