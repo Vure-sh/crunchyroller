@@ -16,7 +16,7 @@ let watcherState = {
 };
 let monitoredSeriesMap = new Map();
 
-const VIDEO_OPTIONS = [
+let VIDEO_OPTIONS = [
   { val: 'none', label: 'none (audio & subs only)' },
   { val: '1080p', label: '1080p' },
   { val: '720p', label: '720p' },
@@ -24,6 +24,25 @@ const VIDEO_OPTIONS = [
   { val: '360p', label: '360p' },
   { val: '240p', label: '240p' }
 ];
+
+// Update video options based on available qualities from fetched series
+function updateVideoOptions(availableQualities) {
+  if (!availableQualities || !Array.isArray(availableQualities)) {
+    return;
+  }
+  
+  // Keep "none" option, add dynamic qualities
+  VIDEO_OPTIONS = [
+    { val: 'none', label: 'none (audio & subs only)' },
+    ...availableQualities.map(q => ({ val: q, label: q }))
+  ];
+  
+  // Reinitialize dropdown if it exists
+  if (ddVideo) {
+    const currentVal = ddVideo.value || '1080p';
+    ddVideo = new CheckboxDropdown('dd-video', 'vq', VIDEO_OPTIONS, currentVal, () => saveCfg(), false);
+  }
+}
 
 const AUDIO_FORMAT_OPTIONS = [
   { val: 'mka', label: '.mka (audio + subs)' },
@@ -1805,6 +1824,11 @@ function updateMultiAnimeTreeHeaders() {
     const data = loadedAnimeList[0];
     if (titleEl) titleEl.textContent = data.title;
     if (summaryEl) summaryEl.style.display = 'none';
+
+    // Update video quality dropdown based on available qualities
+    if (data.available_qualities) {
+      updateVideoOptions(data.available_qualities);
+    }
 
     if (headerEl) {
       const posterImg = document.getElementById('tree-poster');
