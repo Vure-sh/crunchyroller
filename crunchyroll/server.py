@@ -1500,6 +1500,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "poster": poster,
                     "seasons": seasons,
                     "avail_audios": avail_audios,
+                    "available_qualities": s.get("available_qualities", ["1080p", "720p", "480p", "360p"]),
                 }
 
             try:
