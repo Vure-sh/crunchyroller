@@ -5222,6 +5222,35 @@ async function simulateWatcherRelease(sid) {
   }
 }
 
+// Per-series quality override
+function setSeriesQuality(seriesId, quality) {
+  localStorage.setItem(`series_quality_${seriesId}`, quality);
+  toast(`Quality set to ${quality} for this series`);
+}
+
+// Batch quality selection for episodes
+function setEpisodesQuality(episodeIds, quality) {
+  episodeIds.forEach(epId => {
+    localStorage.setItem(`ep_quality_${epId}`, quality);
+  });
+  toast(`Quality set to ${quality} for ${episodeIds.length} episodes`);
+}
+
+// Load per-series quality
+function loadSeriesQuality(seriesId) {
+  return localStorage.getItem(`series_quality_${seriesId}`) || null;
+}
+
+// Load episode quality
+function loadEpisodeQuality(epId) {
+  return localStorage.getItem(`ep_quality_${epId}`) || null;
+}
+
+// Search quality filter
+function filterCatalogByQuality(quality) {
+  filterCatalog(document.getElementById('catalog-filter-input').value, quality);
+}
+
 async function removeMonitoredSeries(sid) {
   if (!sid) return;
   try {
