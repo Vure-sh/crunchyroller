@@ -22,6 +22,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "force_download": False,
     "enable_logging": True,
     "audio_fallback": True,
+    "async_download": True,  # Enable async download engine (6x faster)
 }
 
 
