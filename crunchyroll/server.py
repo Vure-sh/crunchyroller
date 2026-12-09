@@ -5,6 +5,7 @@ import logging
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -68,6 +69,7 @@ from crunchyroll.api import (
 from crunchyroll.auth import DATA_DIR, load_config, save_config
 from crunchyroll.downloader import download_episode
 from crunchyroll.http_client import CrunchyrollHttpClient
+from crunchyroll.library import PLAYBACK_MANAGER, list_library, record_playback_progress
 from crunchyroll.queue import DownloadQueue
 from crunchyroll.session_pool import ConcurrencyConfig
 from crunchyroll.state_store import StateStore
@@ -1260,6 +1262,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             })
             return
 
+        elif path == "/api/library":
+            with LOCK:
+                library_root = STATE["config"].get("download_dir") or DEFAULT_DOWNLOAD_DIR
+            try:
+                result = list_library(library_root)
+                self._json({"success": True, **result})
+            except Exception as e:
+                logger.error("Library scan failed: %s", e, exc_info=True)
+                self._json({"success": False, "error": str(e), "items": [], "count": 0}, 500)
+            return
+
         elif path == "/api/partials/status":
             with LOCK:
                 dl_dir = STATE["config"].get("download_dir") or DEFAULT_DOWNLOAD_DIR
@@ -1447,6 +1460,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         elif path.startswith("/api/"):
             self._json({"success": False, "error": f"Endpoint not found: {path}"}, 404)
+            return
+
+        if path.startswith("/media/"):
+            parts = path.split("/")
+            if len(parts) != 4:
+                self.send_error(404, "Media asset not found")
+                return
+            asset = PLAYBACK_MANAGER.get_asset(parts[2], parts[3])
+            if not asset:
+                self.send_error(404, "Media asset not found")
+                return
+            asset_path, content_type = asset
+            try:
+                size = os.path.getsize(asset_path)
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(size))
+                self.send_header("Cache-Control", "private, max-age=60" if parts[3].endswith(".ts") else "no-cache")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                with open(asset_path, "rb") as f:
+                    shutil.copyfileobj(f, self.wfile)
+            except OSError:
+                self.send_error(404, "Media asset not found")
             return
 
         # serve static files from web/ directory
@@ -1697,6 +1734,48 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json({"success": True, "download_dir": chosen})
             else:
                 self._json({"success": False, "error": "No directory selected", "cancelled": True})
+            return
+
+        elif path == "/api/library/play":
+            item_id = str(data.get("id") or "").strip()
+            if not item_id:
+                self._json({"success": False, "error": "Library item id is required"}, 400)
+                return
+            with LOCK:
+                library_root = STATE["config"].get("download_dir") or DEFAULT_DOWNLOAD_DIR
+            try:
+                playback = PLAYBACK_MANAGER.prepare(library_root, item_id)
+                self._json({"success": True, **playback})
+            except FileNotFoundError as e:
+                self._json({"success": False, "error": str(e)}, 404)
+            except (ValueError, RuntimeError) as e:
+                self._json({"success": False, "error": str(e)}, 400)
+            except Exception as e:
+                logger.error("Could not prepare browser playback for %s: %s", item_id, e, exc_info=True)
+                self._json({"success": False, "error": "Could not prepare playback. Check FFmpeg and the media file."}, 500)
+            return
+
+        elif path == "/api/library/progress":
+            item_id = str(data.get("id") or "").strip()
+            if not item_id:
+                self._json({"success": False, "error": "Library item id is required"}, 400)
+                return
+            with LOCK:
+                library_root = STATE["config"].get("download_dir") or DEFAULT_DOWNLOAD_DIR
+            try:
+                record = record_playback_progress(
+                    library_root,
+                    item_id,
+                    data.get("position", 0),
+                    data.get("duration", 0),
+                    bool(data.get("completed", False)),
+                )
+                self._json({"success": True, "progress": record})
+            except (FileNotFoundError, ValueError) as e:
+                self._json({"success": False, "error": str(e)}, 400)
+            except Exception as e:
+                logger.error("Could not save playback progress for %s: %s", item_id, e, exc_info=True)
+                self._json({"success": False, "error": "Could not save playback progress"}, 500)
             return
 
         elif path == "/api/search":
