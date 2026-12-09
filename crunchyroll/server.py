@@ -1,4 +1,5 @@
 import concurrent.futures
+import hashlib
 import http.server
 import json
 import logging
@@ -11,7 +12,7 @@ import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 import webbrowser
 
 from crunchyroll import __version__
@@ -69,7 +70,14 @@ from crunchyroll.api import (
 from crunchyroll.auth import load_config, save_config
 from crunchyroll.downloader import download_episode
 from crunchyroll.http_client import CrunchyrollHttpClient
-from crunchyroll.library import PLAYBACK_MANAGER, list_library, record_playback_progress
+from crunchyroll.auth import DATA_DIR
+from crunchyroll.library import (
+    PLAYBACK_MANAGER,
+    VIDEO_EXTENSIONS,
+    _probe_media,
+    list_library,
+    record_playback_progress,
+)
 from crunchyroll.queue import DownloadQueue
 from crunchyroll.session_pool import ConcurrencyConfig
 from crunchyroll.state_store import StateStore
@@ -663,6 +671,88 @@ def _origin_allowed(hostname: Optional[str]) -> bool:
 
 
 # http request handler
+_LIBRARY_ART_DIR = os.path.join(DATA_DIR, "library_art")
+_LIBRARY_ART_LOCK = threading.Lock()
+_LIBRARY_ART_BUSY: set = set()
+
+
+def _library_art_name(rel: str, size: int, mtime: int) -> str:
+    digest = hashlib.sha1(f"{rel}:{size}:{mtime}".encode("utf-8")).hexdigest()
+    return digest[:24] + ".jpg"
+
+
+def _cover_art_stream(path: str) -> Optional[int]:
+    """Stream index of an embedded cover image, when the file carries one."""
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries",
+             "stream=index,codec_type:stream_disposition=attached_pic", "-of", "json", path],
+            capture_output=True, text=True, timeout=15,
+        )
+        streams = json.loads(result.stdout or "{}").get("streams") or []
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    for stream in streams:
+        if (stream.get("disposition") or {}).get("attached_pic"):
+            try:
+                return int(stream.get("index"))
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _run_art_ffmpeg(args: List[str], output: str, timeout: int = 60) -> bool:
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", *args, "-frames:v", "1",
+             "-vf", "scale=w='min(480,iw)':h=-2", "-q:v", "4", output],
+            capture_output=True, timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and os.path.isfile(output) and os.path.getsize(output) > 0
+
+
+def _library_art(rel: str, path: str, size: int, mtime: int) -> Optional[str]:
+    """Embedded cover art first, else a frame from a couple of minutes in. Cached on disk.
+
+    Returns None when the file offers neither, so the card keeps its placeholder tile.
+    """
+    name = _library_art_name(rel, size, mtime)
+    cached = os.path.join(_LIBRARY_ART_DIR, name)
+    if os.path.isfile(cached) and os.path.getsize(cached) > 0:
+        return cached
+    with _LIBRARY_ART_LOCK:
+        if name in _LIBRARY_ART_BUSY:
+            return None
+        _LIBRARY_ART_BUSY.add(name)
+    try:
+        os.makedirs(_LIBRARY_ART_DIR, exist_ok=True)
+        temp = os.path.join(_LIBRARY_ART_DIR, f".{name}.{os.getpid()}.tmp.jpg")
+        made = False
+        cover = _cover_art_stream(path)
+        if cover is not None:
+            made = _run_art_ffmpeg(["-i", path, "-map", f"0:{cover}"], temp)
+        if not made:
+            try:
+                duration = float(_probe_media(path).get("duration") or 0.0)
+            except Exception:
+                duration = 0.0
+            seek = 120.0 if duration >= 180 else max(0.0, duration * 0.25)
+            made = _run_art_ffmpeg(["-ss", f"{seek:.1f}", "-i", path, "-map", "0:v:0"], temp)
+        if made:
+            os.replace(temp, cached)
+            return cached
+        try:
+            os.remove(temp)
+        except OSError:
+            pass
+        return None
+    finally:
+        with _LIBRARY_ART_LOCK:
+            _LIBRARY_ART_BUSY.discard(name)
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_): pass
 
@@ -714,6 +804,47 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else:
             self.send_response(403)
             self.end_headers()
+
+    def _serve_library_art(self, rel_path: str) -> None:
+        """Poster for one library card: embedded cover art, else a frame from the file."""
+        dl_dir = STATE["config"].get("download_dir") or DEFAULT_DOWNLOAD_DIR
+        root = os.path.realpath(dl_dir)
+        target = os.path.realpath(os.path.join(root, rel_path))
+        try:
+            inside = os.path.commonpath([root, target]) == root
+        except ValueError:
+            inside = False
+        if (
+            not inside
+            or not os.path.isfile(target)
+            or os.path.splitext(target)[1].lower() not in VIDEO_EXTENSIONS
+        ):
+            self.send_error(404, "Artwork not found")
+            return
+        try:
+            stat = os.stat(target)
+            art = _library_art(rel_path.replace(os.sep, "/"), target, stat.st_size, int(stat.st_mtime))
+        except Exception as exc:
+            logger.warning("Library artwork failed for %s: %s", rel_path, exc)
+            art = None
+        if not art:
+            self.send_error(404, "Artwork not found")
+            return
+        try:
+            with open(art, "rb") as handle:
+                payload = handle.read()
+        except OSError:
+            self.send_error(404, "Artwork not found")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "private, max-age=86400")
+        self.end_headers()
+        try:
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_GET(self):
         parsed_url = urlparse(self.path)
@@ -901,11 +1032,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             })
             return
 
+        elif path == "/api/library/art":
+            rel_path = (parse_qs(parsed_url.query).get("rel") or [""])[0]
+            self._serve_library_art(rel_path)
+            return
+
         elif path == "/api/library":
             with LOCK:
                 library_root = STATE["config"].get("download_dir") or DEFAULT_DOWNLOAD_DIR
             try:
                 result = list_library(library_root)
+                for entry in result.get("items") or []:
+                    entry["poster_url"] = "/api/library/art?rel=" + quote(str(entry.get("id") or ""), safe="")
                 self._json({"success": True, **result})
             except Exception as e:
                 logger.error("Library scan failed: %s", e, exc_info=True)

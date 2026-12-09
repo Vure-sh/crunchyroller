@@ -379,6 +379,83 @@ function formatLibraryDuration(seconds) {
   return hours ? `${hours}h ${minutes}m` : `${minutes}m`;
 }
 
+function librarySeasonLabel(season) {
+  const value = Number(season);
+  if (!Number.isFinite(value) || value <= 0) return 'Specials';
+  return `Season ${value}`;
+}
+
+function buildLibraryCard(item) {
+  const card = document.createElement('article');
+  card.className = `library-item-card${item.watched ? ' is-watched' : ''}`;
+
+  const art = document.createElement('div');
+  art.className = 'library-card-art';
+  if (item.poster_url) {
+    const image = document.createElement('img');
+    image.className = 'library-art-image';
+    image.loading = 'lazy';
+    image.decoding = 'async';
+    image.alt = '';
+    image.addEventListener('load', () => art.classList.add('has-poster'));
+    image.addEventListener('error', () => {
+      image.remove();
+      art.classList.remove('has-poster');
+    });
+    image.src = item.poster_url;
+    art.appendChild(image);
+  }
+  const mark = document.createElement('span');
+  mark.className = 'library-art-mark';
+  mark.textContent = (item.series || item.title || 'A').trim().slice(0, 1).toUpperCase();
+  art.appendChild(mark);
+  const play = document.createElement('span');
+  play.className = 'library-art-play';
+  play.textContent = '\u25b6';
+  art.appendChild(play);
+  const badge = document.createElement('span');
+  badge.className = `library-state-badge${item.watched ? ' watched' : ''}`;
+  badge.textContent = item.watched ? 'watched' : (item.resume_position > 0 ? 'continue' : 'ready');
+  art.appendChild(badge);
+  card.appendChild(art);
+
+  const body = document.createElement('div');
+  body.className = 'library-card-body';
+  const series = document.createElement('div');
+  series.className = 'library-card-series';
+  series.textContent = item.series || 'Library';
+  body.appendChild(series);
+  const title = document.createElement('h3');
+  title.className = 'library-card-title';
+  title.textContent = item.title || item.filename || 'Episode';
+  body.appendChild(title);
+  const details = document.createElement('div');
+  details.className = 'library-card-details';
+  const episodeLabel = item.season_number || item.episode_number
+    ? `S${String(item.season_number || 1).padStart(2, '0')} \u00b7 E${String(item.episode_number || 0).padStart(2, '0')}`
+    : (item.folder || 'local file');
+  details.textContent = `${episodeLabel} \u00b7 ${formatLibraryDuration(item.duration)}`;
+  body.appendChild(details);
+
+  if (item.resume_position > 0 && item.duration > 0 && !item.watched) {
+    const progress = document.createElement('div');
+    progress.className = 'library-progress-track';
+    const fill = document.createElement('span');
+    fill.style.width = `${Math.min(100, (item.resume_position / item.duration) * 100)}%`;
+    progress.appendChild(fill);
+    body.appendChild(progress);
+  }
+
+  const action = document.createElement('button');
+  action.type = 'button';
+  action.className = 'btn-s library-play-button';
+  action.textContent = item.resume_position > 0 && !item.watched ? 'resume episode' : 'play episode';
+  action.addEventListener('click', () => playLibraryItem(item.id));
+  body.appendChild(action);
+  card.appendChild(body);
+  return card;
+}
+
 function renderLibraryItems(items = libraryVisibleItems) {
   const list = libraryElement('library-list');
   const count = libraryElement('library-count');
@@ -386,61 +463,53 @@ function renderLibraryItems(items = libraryVisibleItems) {
   list.replaceChildren();
   count.textContent = `${items.length} ${items.length === 1 ? 'episode' : 'episodes'}`;
 
+  const series = new Map();
   for (const item of items) {
-    const card = document.createElement('article');
-    card.className = `library-item-card${item.watched ? ' is-watched' : ''}`;
+    const name = (item.series || 'Library').trim() || 'Library';
+    if (!series.has(name)) series.set(name, new Map());
+    const seasons = series.get(name);
+    const key = Number(item.season_number) || 0;
+    if (!seasons.has(key)) seasons.set(key, []);
+    seasons.get(key).push(item);
+  }
 
-    const art = document.createElement('div');
-    art.className = 'library-card-art';
-    const mark = document.createElement('span');
-    mark.className = 'library-art-mark';
-    mark.textContent = (item.series || item.title || 'A').trim().slice(0, 1).toUpperCase();
-    art.appendChild(mark);
-    const play = document.createElement('span');
-    play.className = 'library-art-play';
-    play.textContent = '▶';
-    art.appendChild(play);
-    const badge = document.createElement('span');
-    badge.className = `library-state-badge${item.watched ? ' watched' : ''}`;
-    badge.textContent = item.watched ? 'watched' : (item.resume_position > 0 ? 'continue' : 'ready');
-    art.appendChild(badge);
-    card.appendChild(art);
+  for (const [name, seasons] of series) {
+    const block = document.createElement('section');
+    block.className = 'library-series-block';
 
-    const body = document.createElement('div');
-    body.className = 'library-card-body';
-    const series = document.createElement('div');
-    series.className = 'library-card-series';
-    series.textContent = item.series || 'Library';
-    body.appendChild(series);
-    const title = document.createElement('h3');
-    title.className = 'library-card-title';
-    title.textContent = item.title || item.filename || 'Episode';
-    body.appendChild(title);
-    const details = document.createElement('div');
-    details.className = 'library-card-details';
-    const episodeLabel = item.season_number || item.episode_number
-      ? `S${String(item.season_number || 1).padStart(2, '0')} · E${String(item.episode_number || 0).padStart(2, '0')}`
-      : (item.folder || 'local file');
-    details.textContent = `${episodeLabel} · ${formatLibraryDuration(item.duration)}`;
-    body.appendChild(details);
+    const head = document.createElement('div');
+    head.className = 'library-series-head';
+    const title = document.createElement('h2');
+    title.className = 'library-series-title';
+    title.textContent = name;
+    title.title = name;
+    head.appendChild(title);
+    let total = 0;
+    seasons.forEach((episodes) => { total += episodes.length; });
+    const meta = document.createElement('span');
+    meta.className = 'library-series-meta';
+    meta.textContent = `${total} ${total === 1 ? 'episode' : 'episodes'}`;
+    head.appendChild(meta);
+    block.appendChild(head);
 
-    if (item.resume_position > 0 && item.duration > 0 && !item.watched) {
-      const progress = document.createElement('div');
-      progress.className = 'library-progress-track';
-      const fill = document.createElement('span');
-      fill.style.width = `${Math.min(100, (item.resume_position / item.duration) * 100)}%`;
-      progress.appendChild(fill);
-      body.appendChild(progress);
+    const seasonKeys = [...seasons.keys()].sort((a, b) => a - b);
+    const showDivider = seasonKeys.length > 1;
+    for (const key of seasonKeys) {
+      if (showDivider) {
+        const divider = document.createElement('div');
+        divider.className = 'library-season-divider';
+        const label = document.createElement('span');
+        label.className = 'library-season-label';
+        label.textContent = librarySeasonLabel(key);
+        divider.appendChild(label);
+        block.appendChild(divider);
+      }
+      const grid = document.createElement('div');
+      grid.className = 'library-season-grid';
+      for (const item of seasons.get(key)) grid.appendChild(buildLibraryCard(item));
+      block.appendChild(grid);
     }
-
-    const action = document.createElement('button');
-    action.type = 'button';
-    action.className = 'btn-s library-play-button';
-    action.textContent = item.resume_position > 0 && !item.watched ? 'resume episode' : 'play episode';
-    action.addEventListener('click', () => playLibraryItem(item.id));
-    body.appendChild(action);
-    card.appendChild(body);
-    list.appendChild(card);
+    list.appendChild(block);
   }
 
   const empty = libraryElement('library-empty');
