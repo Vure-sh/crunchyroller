@@ -116,6 +116,7 @@ def _invoke_progress_cb(
     speed_str: str,
     speed_mb_s: float,
     status: str,
+    eta_seconds: Optional[float] = None,
 ) -> None:
     """Invoke progress callback safely supporting various callback signatures."""
     if not cb:
@@ -123,7 +124,9 @@ def _invoke_progress_cb(
     try:
         sig = inspect.signature(cb)
         num_params = len(sig.parameters)
-        if num_params == 5:
+        if num_params == 6:
+            cb(title, completed, total, speed_str, status, eta_seconds)
+        elif num_params == 5:
             cb(title, completed, total, speed_str, status)
         elif num_params == 3:
             cb(completed, total, speed_mb_s)
@@ -286,6 +289,12 @@ def download_parts(
                 except Exception:
                     pass
                 if progress_cb:
+                    # Calculate ETA
+                    eta_seconds = None
+                    if speed_mb_s > 0 and total_bytes > completed_bytes:
+                        remaining_bytes = total_bytes - completed_bytes
+                        eta_seconds = remaining_bytes / (speed_mb_s * 1024 * 1024)
+                    
                     _invoke_progress_cb(
                         progress_cb,
                         ep_title,
@@ -294,6 +303,7 @@ def download_parts(
                         f"{speed_mb_s:.2f} MB/s",
                         speed_mb_s,
                         f"{track_type}-file",
+                        eta_seconds,
                     )
 
             total_bytes = 0
@@ -1894,8 +1904,8 @@ def download_episode(
         except Exception as exc:
             logger.debug("Could not fetch chapter markers: %s", exc)
 
-        # For standalone audio-only format or .m4a output, export companion subtitle files before muxing/cleanup
-        if (is_audio_only and audio_format == "standalone") or ext == ".m4a":
+        # For standalone audio format (.m4a + .ass), export companion subtitle files regardless of video mode
+        if audio_format == "standalone":
             for sub in sub_tracks:
                 if sub.file and os.path.exists(sub.file):
                     sub_ext = os.path.splitext(sub.file)[1] or ".ass"
