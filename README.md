@@ -18,6 +18,11 @@ Multi-track audio, soft subs, skip chapters, auto decryption, one clean MKV.
 - <picture><source media="(prefers-color-scheme: dark)" srcset="readme-assets/icon-headphones-dark.svg"><img width="16" src="readme-assets/icon-headphones-light.svg" alt=""></picture> **All dubs and soft subs in one MKV**, with skip chapters for Intro/Outro
 - <picture><source media="(prefers-color-scheme: dark)" srcset="readme-assets/icon-repeat-dark.svg"><img width="16" src="readme-assets/icon-repeat-light.svg" alt=""></picture> **Queue with pause/resume**, batch whole seasons or series
 - <picture><source media="(prefers-color-scheme: dark)" srcset="readme-assets/icon-tv-dark.svg"><img width="16" src="readme-assets/icon-tv-light.svg" alt=""></picture> **Plex/Jellyfin-ready naming** out of the box
+- **Local anime library player** with browser streaming, audio/subtitle selection, and resume progress
+
+## Local Library Player
+
+Open **my library** in the web GUI to browse episodes in your configured download folder. Crunchyroller prepares browser-compatible HLS streams with FFmpeg, keeps playback progress between sessions, and can load supported embedded text subtitles or matching sidecar subtitle files. The first play of a file may take a moment while its stream is prepared; generated streams are cached in Crunchyroller's data directory. FFmpeg and FFprobe must be available on the machine running Crunchyroller.
 
 ## <picture><source media="(prefers-color-scheme: dark)" srcset="readme-assets/icon-download-dark.svg"><img width="22" src="readme-assets/icon-download-light.svg" alt=""></picture> Auto-Downloader
 
