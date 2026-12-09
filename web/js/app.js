@@ -7,6 +7,17 @@ let ddAudio = null;
 let ddSubs = null;
 let ddBitrate = null;
 let ddAudioFormat = null;
+let libraryItems = [];
+let libraryVisibleItems = [];
+let libraryLoaded = false;
+let libraryLoading = false;
+let libraryHls = null;
+let libraryCurrentItem = null;
+let libraryPlaybackReady = false;
+let libraryPlayGeneration = 0;
+let libraryLastProgressSave = 0;
+let libraryProgressTimer = null;
+let libraryProgressSaving = false;
 let watcherState = {
   enabled: true,
   is_checking: false,
@@ -355,6 +366,401 @@ async function api(endpoint, payload = null) {
   } catch (netErr) {
     return { success: false, error: netErr.message };
   }
+}
+
+function libraryElement(id) {
+  return document.getElementById(id);
+}
+
+function formatLibraryDuration(seconds) {
+  const value = Math.max(0, Math.floor(Number(seconds) || 0));
+  if (!value) return 'duration unknown';
+  const hours = Math.floor(value / 3600);
+  const minutes = Math.floor((value % 3600) / 60);
+  return hours ? `${hours}h ${minutes}m` : `${minutes}m`;
+}
+
+function renderLibraryItems(items = libraryVisibleItems) {
+  const list = libraryElement('library-list');
+  const count = libraryElement('library-count');
+  if (!list || !count) return;
+  list.replaceChildren();
+  count.textContent = `${items.length} ${items.length === 1 ? 'episode' : 'episodes'}`;
+
+  for (const item of items) {
+    const card = document.createElement('article');
+    card.className = `library-item-card${item.watched ? ' is-watched' : ''}`;
+
+    const art = document.createElement('div');
+    art.className = 'library-card-art';
+    const mark = document.createElement('span');
+    mark.className = 'library-art-mark';
+    mark.textContent = (item.series || item.title || 'A').trim().slice(0, 1).toUpperCase();
+    art.appendChild(mark);
+    const play = document.createElement('span');
+    play.className = 'library-art-play';
+    play.textContent = '▶';
+    art.appendChild(play);
+    const badge = document.createElement('span');
+    badge.className = `library-state-badge${item.watched ? ' watched' : ''}`;
+    badge.textContent = item.watched ? 'watched' : (item.resume_position > 0 ? 'continue' : 'ready');
+    art.appendChild(badge);
+    card.appendChild(art);
+
+    const body = document.createElement('div');
+    body.className = 'library-card-body';
+    const series = document.createElement('div');
+    series.className = 'library-card-series';
+    series.textContent = item.series || 'Library';
+    body.appendChild(series);
+    const title = document.createElement('h3');
+    title.className = 'library-card-title';
+    title.textContent = item.title || item.filename || 'Episode';
+    body.appendChild(title);
+    const details = document.createElement('div');
+    details.className = 'library-card-details';
+    const episodeLabel = item.season_number || item.episode_number
+      ? `S${String(item.season_number || 1).padStart(2, '0')} · E${String(item.episode_number || 0).padStart(2, '0')}`
+      : (item.folder || 'local file');
+    details.textContent = `${episodeLabel} · ${formatLibraryDuration(item.duration)}`;
+    body.appendChild(details);
+
+    if (item.resume_position > 0 && item.duration > 0 && !item.watched) {
+      const progress = document.createElement('div');
+      progress.className = 'library-progress-track';
+      const fill = document.createElement('span');
+      fill.style.width = `${Math.min(100, (item.resume_position / item.duration) * 100)}%`;
+      progress.appendChild(fill);
+      body.appendChild(progress);
+    }
+
+    const action = document.createElement('button');
+    action.type = 'button';
+    action.className = 'btn-s library-play-button';
+    action.textContent = item.resume_position > 0 && !item.watched ? 'resume episode' : 'play episode';
+    action.addEventListener('click', () => playLibraryItem(item.id));
+    body.appendChild(action);
+    card.appendChild(body);
+    list.appendChild(card);
+  }
+
+  const empty = libraryElement('library-empty');
+  if (empty) empty.style.display = libraryItems.length === 0 ? 'flex' : 'none';
+  if (items.length === 0 && libraryItems.length > 0) {
+    const noMatches = document.createElement('div');
+    noMatches.className = 'library-message';
+    noMatches.textContent = 'No episodes match this search.';
+    list.appendChild(noMatches);
+  }
+}
+
+async function loadLibrary(force = false) {
+  if (libraryLoading) return;
+  libraryLoading = true;
+  const loading = libraryElement('library-loading');
+  const error = libraryElement('library-error');
+  const refresh = libraryElement('library-refresh-btn');
+  if (loading) loading.style.display = 'block';
+  if (error) error.style.display = 'none';
+  if (refresh) refresh.disabled = true;
+  try {
+    const response = await api('/api/library');
+    if (!response.success) throw new Error(response.error || 'Could not read the local library.');
+    libraryItems = Array.isArray(response.items) ? response.items : [];
+    libraryLoaded = true;
+    const note = libraryElement('library-scan-note');
+    if (note) {
+      const parts = [];
+      if (response.truncated) parts.push('Showing the first 5,000 files');
+      if (response.unreadable_count) parts.push(`${response.unreadable_count} file${response.unreadable_count === 1 ? '' : 's'} could not be indexed`);
+      note.textContent = parts.join(' · ');
+    }
+    filterLibrary(libraryElement('library-search')?.value || '');
+    if (response.error && libraryItems.length === 0 && error) {
+      error.textContent = response.error;
+      error.style.display = 'block';
+    }
+  } catch (err) {
+    if (error) {
+      error.textContent = err.message || 'Could not load your library.';
+      error.style.display = 'block';
+    }
+  } finally {
+    libraryLoading = false;
+    if (loading) loading.style.display = 'none';
+    if (refresh) refresh.disabled = false;
+  }
+}
+
+function filterLibrary(query = '') {
+  const needle = String(query || '').trim().toLocaleLowerCase();
+  libraryVisibleItems = needle
+    ? libraryItems.filter(item => [item.series, item.title, item.filename, item.folder]
+      .some(value => String(value || '').toLocaleLowerCase().includes(needle)))
+    : [...libraryItems];
+  renderLibraryItems(libraryVisibleItems);
+}
+
+function setLibraryPlayerStatus(message) {
+  const status = libraryElement('library-player-status');
+  if (status) status.textContent = message;
+}
+
+function setLibraryOverlay(visible, message = 'Preparing your stream…') {
+  const overlay = libraryElement('library-player-overlay');
+  if (!overlay) return;
+  overlay.style.display = visible ? 'flex' : 'none';
+  const label = overlay.querySelector('span');
+  if (label) label.textContent = message;
+}
+
+function clearLibraryVideo() {
+  if (libraryHls) {
+    libraryHls.destroy();
+    libraryHls = null;
+  }
+  const video = libraryElement('library-video');
+  if (video) {
+    video.pause();
+    video.removeAttribute('src');
+    video.querySelectorAll('track').forEach(track => track.remove());
+    video.load();
+    video.onpause = null;
+    video.ontimeupdate = null;
+    video.onended = null;
+    video.onloadedmetadata = null;
+  }
+  const audio = libraryElement('library-audio-select');
+  if (audio) {
+    audio.replaceChildren();
+    audio.disabled = true;
+  }
+  const subtitles = libraryElement('library-subtitle-select');
+  if (subtitles) {
+    subtitles.replaceChildren();
+    const off = document.createElement('option');
+    off.value = '-1';
+    off.textContent = 'off';
+    subtitles.appendChild(off);
+    subtitles.disabled = true;
+  }
+}
+
+async function saveLibraryProgress(completed = false) {
+  const video = libraryElement('library-video');
+  const item = libraryCurrentItem;
+  if (!item || !video || !libraryPlaybackReady) return;
+  const duration = Number(video.duration) || Number(item.duration) || 0;
+  const position = completed ? duration : (Number(video.currentTime) || 0);
+  if (!duration && !position) return;
+  if (libraryProgressSaving) return;
+  libraryProgressSaving = true;
+  libraryLastProgressSave = Date.now();
+  try {
+    const response = await api('/api/library/progress', {
+      id: item.id,
+      position,
+      duration,
+      completed,
+    });
+    if (response.success) {
+      item.resume_position = response.progress?.position || 0;
+      item.watched = Boolean(response.progress?.watched);
+      renderLibraryItems(libraryVisibleItems);
+    }
+  } finally {
+    libraryProgressSaving = false;
+  }
+}
+
+function queueLibraryProgress(immediate = false) {
+  if (!libraryCurrentItem) return;
+  clearTimeout(libraryProgressTimer);
+  libraryProgressTimer = setTimeout(() => { saveLibraryProgress(); }, immediate ? 80 : 500);
+}
+
+async function flushLibraryProgress(completed = false) {
+  clearTimeout(libraryProgressTimer);
+  libraryProgressTimer = null;
+  while (libraryProgressSaving) {
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  await saveLibraryProgress(completed);
+}
+
+function populateLibraryAudioTracks(serverTracks = []) {
+  const select = libraryElement('library-audio-select');
+  const video = libraryElement('library-video');
+  if (!select) return;
+  select.replaceChildren();
+  const tracks = libraryHls?.audioTracks?.length
+    ? libraryHls.audioTracks.map((track, index) => ({
+      index,
+      label: track.name || track.lang || serverTracks[index]?.label || `Audio ${index + 1}`,
+    }))
+    : serverTracks.map((track, index) => ({ index, label: track.label || track.language || `Audio ${index + 1}` }));
+  if (!tracks.length) {
+    const option = document.createElement('option');
+    option.textContent = 'no audio tracks';
+    select.appendChild(option);
+    select.disabled = true;
+    return;
+  }
+  tracks.forEach(track => {
+    const option = document.createElement('option');
+    option.value = String(track.index);
+    option.textContent = track.label;
+    select.appendChild(option);
+  });
+  select.disabled = tracks.length < 2;
+  select.onchange = () => {
+    const index = Number(select.value);
+    if (libraryHls?.audioTracks?.length) {
+      libraryHls.audioTrack = index;
+    } else if (video?.audioTracks) {
+      for (let i = 0; i < video.audioTracks.length; i += 1) {
+        video.audioTracks[i].enabled = i === index;
+      }
+    }
+  };
+  if (libraryHls?.audioTracks?.length) select.value = String(Math.max(0, libraryHls.audioTrack));
+}
+
+function populateLibrarySubtitles(tracks = []) {
+  const select = libraryElement('library-subtitle-select');
+  const video = libraryElement('library-video');
+  if (!select || !video) return;
+  select.replaceChildren();
+  const off = document.createElement('option');
+  off.value = '-1';
+  off.textContent = 'off';
+  select.appendChild(off);
+  tracks.forEach((track, index) => {
+    const element = document.createElement('track');
+    element.kind = 'subtitles';
+    element.label = track.label || `Subtitle ${index + 1}`;
+    element.srclang = track.language || 'und';
+    element.src = track.url;
+    video.appendChild(element);
+
+    const option = document.createElement('option');
+    option.value = String(index);
+    option.textContent = element.label;
+    select.appendChild(option);
+  });
+  select.disabled = tracks.length === 0;
+  select.onchange = () => {
+    const selected = Number(select.value);
+    for (let i = 0; i < video.textTracks.length; i += 1) {
+      video.textTracks[i].mode = i === selected ? 'showing' : 'disabled';
+    }
+  };
+}
+
+async function playLibraryItem(itemId) {
+  const item = libraryItems.find(entry => entry.id === itemId);
+  if (!item) return;
+  if (libraryCurrentItem) await flushLibraryProgress();
+  const generation = ++libraryPlayGeneration;
+  libraryCurrentItem = null;
+  clearLibraryVideo();
+  libraryCurrentItem = item;
+  libraryPlaybackReady = false;
+  libraryLastProgressSave = 0;
+
+  const panel = libraryElement('library-player-panel');
+  if (panel) {
+    panel.style.display = 'block';
+    panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+  const series = libraryElement('library-player-series');
+  const title = libraryElement('library-player-title');
+  if (series) series.textContent = item.series || 'Local library';
+  if (title) title.textContent = item.title || item.filename || 'Episode';
+  setLibraryPlayerStatus('Preparing a browser friendly stream…');
+  setLibraryOverlay(true);
+
+  const response = await api('/api/library/play', { id: item.id });
+  if (generation !== libraryPlayGeneration) return;
+  if (!response.success) {
+    setLibraryOverlay(false);
+    setLibraryPlayerStatus(response.error || 'Could not prepare playback.');
+    toast(response.error || 'Could not prepare playback.', 'err');
+    return;
+  }
+
+  const video = libraryElement('library-video');
+  if (!video) return;
+  populateLibrarySubtitles(response.subtitle_tracks || []);
+  const startAt = Number(item.resume_position) || 0;
+  video.onloadedmetadata = () => {
+    if (generation !== libraryPlayGeneration) return;
+    libraryPlaybackReady = true;
+    const duration = Number(video.duration) || Number(response.duration) || 0;
+    if (startAt > 5 && (!duration || startAt < duration - 10)) video.currentTime = startAt;
+    setLibraryOverlay(false);
+    setLibraryPlayerStatus(startAt > 5 ? `Ready · resuming at ${formatLibraryDuration(startAt)}` : 'Ready to watch');
+    video.play().catch(() => setLibraryPlayerStatus('Stream ready · press play to begin'));
+  };
+  video.onpause = () => {
+    if (libraryCurrentItem && !video.ended && video.currentTime > 0) queueLibraryProgress(true);
+  };
+  video.ontimeupdate = () => {
+    if (libraryCurrentItem && Date.now() - libraryLastProgressSave > 15000) queueLibraryProgress();
+  };
+  video.onended = async () => {
+    await flushLibraryProgress(true);
+    if (generation === libraryPlayGeneration) playAdjacentLibraryItem(1);
+  };
+
+  if (window.Hls && window.Hls.isSupported()) {
+    libraryHls = new window.Hls({ enableWorker: true });
+    libraryHls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+      if (generation !== libraryPlayGeneration) return;
+      populateLibraryAudioTracks(response.audio_tracks || []);
+    });
+    libraryHls.on(window.Hls.Events.ERROR, (_event, details) => {
+      if (details?.fatal && generation === libraryPlayGeneration) {
+        setLibraryOverlay(false);
+        setLibraryPlayerStatus('Playback stream error');
+        toast('The browser could not play this stream. Try another browser.', 'err');
+      }
+    });
+    libraryHls.loadSource(response.playlist_url);
+    libraryHls.attachMedia(video);
+  } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+    populateLibraryAudioTracks(response.audio_tracks || []);
+    video.src = response.playlist_url;
+  } else {
+    setLibraryOverlay(false);
+    setLibraryPlayerStatus('This browser does not support HLS playback.');
+  }
+}
+
+async function playAdjacentLibraryItem(delta) {
+  if (!libraryVisibleItems.length) return;
+  const current = libraryCurrentItem;
+  const seriesItems = current
+    ? libraryVisibleItems.filter(item => item.series === current.series)
+    : libraryVisibleItems;
+  const currentIndex = seriesItems.findIndex(item => item.id === current?.id);
+  const nextIndex = currentIndex < 0 ? 0 : currentIndex + delta;
+  if (nextIndex < 0 || nextIndex >= seriesItems.length) {
+    toast(delta > 0 ? 'No more episodes in this series.' : 'This is the first episode in this series.');
+    return;
+  }
+  await playLibraryItem(seriesItems[nextIndex].id);
+}
+
+async function closeLibraryPlayer() {
+  await flushLibraryProgress();
+  libraryPlayGeneration += 1;
+  libraryCurrentItem = null;
+  libraryPlaybackReady = false;
+  clearTimeout(libraryProgressTimer);
+  clearLibraryVideo();
+  const panel = libraryElement('library-player-panel');
+  if (panel) panel.style.display = 'none';
 }
 
 // init app state on page load
@@ -785,6 +1191,9 @@ function switchTab(tabName) {
       watchlistLoaded = true;
       loadUserWatchlist();
     }
+  }
+  if (tabName === 'library' && !libraryLoaded) {
+    loadLibrary();
   }
 
   document.querySelectorAll('.nav-tab').forEach(tab => {
