@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, quote, urlparse
 import webbrowser
 
 from crunchyroll import __version__
+from crunchyroll import anime_meta
 from crunchyroll.logger import get_default_log_dir, get_log_path, is_logging_enabled, set_logging_enabled, setup_logging
 from crunchyroll.version import check_for_updates, get_github_stars
 
@@ -705,7 +706,7 @@ def _run_art_ffmpeg(args: List[str], output: str, timeout: int = 60) -> bool:
     try:
         result = subprocess.run(
             ["ffmpeg", "-v", "error", "-y", *args, "-frames:v", "1",
-             "-vf", "scale=w='min(480,iw)':h=-2", "-q:v", "4", output],
+             "-vf", "scale=w='min(480,iw)':h=-2,format=yuvj420p", "-q:v", "4", output],
             capture_output=True, timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError):
@@ -713,10 +714,33 @@ def _run_art_ffmpeg(args: List[str], output: str, timeout: int = 60) -> bool:
     return result.returncode == 0 and os.path.isfile(output) and os.path.getsize(output) > 0
 
 
-def _library_art(rel: str, path: str, size: int, mtime: int) -> Optional[str]:
-    """Embedded cover art first, else a frame from a couple of minutes in. Cached on disk.
+def _art_source_path(name: str) -> str:
+    return os.path.join(_LIBRARY_ART_DIR, name + ".src")
 
-    Returns None when the file offers neither, so the card keeps its placeholder tile.
+
+def _write_art_source(name: str, source: str) -> None:
+    try:
+        with open(_art_source_path(name), "w", encoding="utf-8") as handle:
+            handle.write(source)
+    except OSError:
+        pass
+
+
+def _read_art_source(name: str) -> str:
+    try:
+        with open(_art_source_path(name), "r", encoding="utf-8") as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
+
+
+def _library_art(rel: str, path: str, size: int, mtime: int, series: str = "") -> Optional[str]:
+    """Cover art for one card, cached on disk.
+
+    Order: a picture stream embedded in the file, then the series cover from public
+    metadata (anime_meta), then a frame from a couple of minutes in. Returns None when
+    none of them produce an image, so the card keeps its placeholder tile. The source
+    that won is written next to the cached file and served as X-Poster-Source.
     """
     name = _library_art_name(rel, size, mtime)
     cached = os.path.join(_LIBRARY_ART_DIR, name)
@@ -730,9 +754,24 @@ def _library_art(rel: str, path: str, size: int, mtime: int) -> Optional[str]:
         os.makedirs(_LIBRARY_ART_DIR, exist_ok=True)
         temp = os.path.join(_LIBRARY_ART_DIR, f".{name}.{os.getpid()}.tmp.jpg")
         made = False
+        source = ""
         cover = _cover_art_stream(path)
         if cover is not None:
             made = _run_art_ffmpeg(["-i", path, "-map", f"0:{cover}"], temp)
+            source = "embedded"
+        if not made and series:
+            try:
+                poster = anime_meta.series_poster(series)
+            except Exception as exc:
+                logger.info("Series poster lookup failed for %r: %s", series, exc)
+                poster = None
+            if poster:
+                try:
+                    shutil.copyfile(poster, temp)
+                    made = os.path.getsize(temp) > 0
+                    source = "metadata"
+                except OSError:
+                    made = False
         if not made:
             try:
                 duration = float(_probe_media(path).get("duration") or 0.0)
@@ -740,8 +779,10 @@ def _library_art(rel: str, path: str, size: int, mtime: int) -> Optional[str]:
                 duration = 0.0
             seek = 120.0 if duration >= 180 else max(0.0, duration * 0.25)
             made = _run_art_ffmpeg(["-ss", f"{seek:.1f}", "-i", path, "-map", "0:v:0"], temp)
+            source = "frame"
         if made:
             os.replace(temp, cached)
+            _write_art_source(name, source)
             return cached
         try:
             os.remove(temp)
@@ -821,9 +862,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         ):
             self.send_error(404, "Artwork not found")
             return
+        rel = rel_path.replace(os.sep, "/")
+        parts = [part for part in rel.split("/") if part]
+        series = parts[0] if len(parts) > 1 else ""
         try:
             stat = os.stat(target)
-            art = _library_art(rel_path.replace(os.sep, "/"), target, stat.st_size, int(stat.st_mtime))
+            art = _library_art(rel, target, stat.st_size, int(stat.st_mtime), series)
         except Exception as exc:
             logger.warning("Library artwork failed for %s: %s", rel_path, exc)
             art = None
@@ -836,8 +880,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except OSError:
             self.send_error(404, "Artwork not found")
             return
+        source = _read_art_source(os.path.basename(art))
         self.send_response(200)
         self.send_header("Content-Type", "image/jpeg")
+        if source:
+            self.send_header("X-Poster-Source", source)
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "private, max-age=86400")
         self.end_headers()

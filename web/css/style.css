@@ -4927,14 +4927,14 @@ textarea.multi-url-input::placeholder {
   display: flex; justify-content: space-between; gap: 12px; color: var(--text-dim, #9aa);
   font-size: 0.64rem; padding: 13px 0 9px; border-top: 1px solid rgba(255,255,255,0.07); margin-top: 14px;
 }
-.library-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(185px, 1fr)); gap: 13px; }
+.library-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 13px; }
 .library-item-card {
   min-width: 0; overflow: hidden; border: 1px solid rgba(255,255,255,0.08); border-radius: 10px;
   background: rgba(255,255,255,0.025); transition: border-color 0.18s, transform 0.18s, background 0.18s;
 }
 .library-item-card:hover { border-color: rgba(255,255,255,0.22); transform: translateY(-2px); background: rgba(255,255,255,0.045); }
 .library-card-art {
-  aspect-ratio: 16 / 9; position: relative; display: grid; place-items: center; overflow: hidden;
+  aspect-ratio: 2 / 3; position: relative; display: grid; place-items: center; overflow: hidden;
   background: radial-gradient(ellipse at 75% 18%, rgba(255,119,91,0.28), transparent 38%),
     linear-gradient(135deg, #242536, #13151f 65%, #1b2029);
 }
