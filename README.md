@@ -24,6 +24,8 @@ Multi-track audio, soft subs, skip chapters, auto decryption, one clean MKV.
 
 Open **my library** in the web GUI to browse episodes in your configured download folder. Crunchyroller prepares browser-compatible HLS streams with FFmpeg, keeps playback progress between sessions, and can load supported embedded text subtitles or matching sidecar subtitle files. The first play of a file may take a moment while its stream is prepared; generated streams are cached in Crunchyroller's data directory. FFmpeg and FFprobe must be available on the machine running Crunchyroller.
 
+For Windows builds, download a prebuilt FFmpeg package linked from [ffmpeg.org](https://ffmpeg.org/download.html), then place `ffmpeg.exe` and `ffprobe.exe` from its `bin` folder beside `build_exe.py` before running the build script. The script bundles them when present and warns if either is missing.
+
 ## <picture><source media="(prefers-color-scheme: dark)" srcset="readme-assets/icon-download-dark.svg"><img width="22" src="readme-assets/icon-download-light.svg" alt=""></picture> Auto-Downloader
 
 Add an anime and new episodes download themselves. Each show gets its own mode (Future Only / All Missing) and its own settings via the gear on its card. Episodes airing before their dub stay pending until the dub drops.
