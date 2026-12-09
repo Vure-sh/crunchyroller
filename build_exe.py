@@ -47,12 +47,25 @@ def build():
     
     readme_path = os.path.join(dist_dir, "README.txt")
 
-    # Copy ffmpeg.exe to dist_dir root next to crunchyroller.exe
-    ffmpeg_src = os.path.join(root, "ffmpeg.exe")
-    ffmpeg_dst = os.path.join(dist_dir, "ffmpeg.exe")
-    if os.path.exists(ffmpeg_src) and not os.path.exists(ffmpeg_dst):
-        print(f"Copying ffmpeg.exe to {ffmpeg_dst}...")
-        shutil.copy2(ffmpeg_src, ffmpeg_dst)
+    # Bundle the FFmpeg tools when they are present beside this build script.
+    # The local library needs both executables; the downloader also uses ffmpeg.
+    for tool_name in ("ffmpeg.exe", "ffprobe.exe"):
+        tool_src = os.path.join(root, tool_name)
+        tool_dst = os.path.join(dist_dir, tool_name)
+        if os.path.isfile(tool_src) and not os.path.exists(tool_dst):
+            print(f"Copying {tool_name} to {tool_dst}...")
+            shutil.copy2(tool_src, tool_dst)
+
+    missing_tools = [
+        name for name in ("ffmpeg.exe", "ffprobe.exe")
+        if not os.path.isfile(os.path.join(dist_dir, name))
+    ]
+    if missing_tools:
+        print(
+            "WARNING: " + ", ".join(missing_tools)
+            + " not found in the package. The local library requires both FFmpeg tools; "
+            "install FFmpeg and make them available on PATH."
+        )
 
     readme_content = f"""========================================================================
                       CRUNCHYROLLER v{__version__}
@@ -77,9 +90,11 @@ REQUIREMENTS:
    * Note: Widevine keys are NOT bundled with this release for legal reasons.
      Search online for "ready to use CDMs" or extract keys via Android Studio.
 
-2. FFMPEG:
-   - Full Release: 'ffmpeg.exe' is already pre-packaged in this folder.
-   - No-FFmpeg Release: Requires FFmpeg installed and accessible in your system PATH.
+2. FFMPEG AND FFPROBE:
+   - Any 'ffmpeg.exe' and 'ffprobe.exe' beside the build script are included in the package.
+   - The local library requires both tools. If they are not included, install FFmpeg
+     and make both executables available in your system PATH.
+   - The No-FFmpeg release omits both tools and requires them in your system PATH.
 
 3. MICROSOFT EDGE WEBVIEW2:
    Required to display the native app window.
@@ -400,7 +415,7 @@ NEED HELP?
                 continue
             for filename in filenames:
                 lower_name = filename.lower()
-                if lower_name == "ffmpeg.exe":
+                if lower_name in {"ffmpeg.exe", "ffprobe.exe"}:
                     continue
                 _, ext = os.path.splitext(lower_name)
                 if lower_name in forbidden_files or ext in forbidden_exts:
