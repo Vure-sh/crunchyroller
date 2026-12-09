@@ -105,6 +105,7 @@ STATE = {
         "antiratelimit_reduce_threads": bool(initial_cfg.get("antiratelimit_reduce_threads", True)),
         "audio_only_format": str(initial_cfg.get("audio_only_format", "mka")),
         "audio_fallback": bool(initial_cfg.get("audio_fallback", True)),
+        "show_stats": bool(initial_cfg.get("show_stats", True)),
     },
     "download": {
         "status":      "idle",
@@ -125,6 +126,55 @@ STATE = {
 }
 set_logging_enabled(STATE["config"]["enable_logging"])
 LOCK = threading.RLock()
+
+# dashboard stats card: cached scan of the download folder (no ffprobe)
+STATS_TTL_SECONDS = 60
+_STATS_CACHE: Dict[str, Any] = {"dir": None, "at": 0.0, "data": None}
+_STATS_LOCK = threading.Lock()
+
+
+def _scan_folder_stats(dl_dir: str) -> Dict[str, Any]:
+    """Count .mkv/.mp4 files, sum their size, and count files modified in the last 7 days.
+    Stat only, never spawns ffprobe. A file exactly 7 days old is outside the window."""
+    episodes = 0
+    this_week = 0
+    total_bytes = 0
+    cutoff = time.time() - 7 * 24 * 3600
+    if os.path.isdir(dl_dir):
+        for root, dirs, files in os.walk(dl_dir):
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d != ".cr_partials"]
+            for f in files:
+                name = f.lower()
+                # skip in-progress downloads: the downloader writes "<name>.tmp<ext>" and renames when done
+                if name.endswith((".mkv", ".mp4")) and not name.endswith((".tmp.mkv", ".tmp.mp4")):
+                    try:
+                        st = os.stat(os.path.join(root, f))
+                    except OSError:
+                        continue
+                    total_bytes += st.st_size
+                    episodes += 1
+                    if st.st_mtime > cutoff:
+                        this_week += 1
+    return {
+        "total_episodes": episodes,
+        "total_size_gb": round(total_bytes / (1024 ** 3), 2),
+        "this_week_downloads": this_week,
+    }
+
+
+def get_folder_stats(dl_dir: str) -> Dict[str, Any]:
+    """Cached scan. One scan at a time; keyed on the folder so changing it rescans."""
+    with _STATS_LOCK:
+        now = time.time()
+        if (
+            _STATS_CACHE["data"] is not None
+            and _STATS_CACHE["dir"] == dl_dir
+            and now - _STATS_CACHE["at"] < STATS_TTL_SECONDS
+        ):
+            return _STATS_CACHE["data"]
+        data = _scan_folder_stats(dl_dir)
+        _STATS_CACHE.update({"dir": dl_dir, "at": time.time(), "data": data})
+        return data
 DOWNLOAD_PAUSE_EVENT = threading.Event()
 DOWNLOAD_PAUSE_EVENT.set()
 DOWNLOAD_CANCEL_EVENT = threading.Event()
@@ -1096,29 +1146,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         elif path == "/api/stats":
-            # Statistics dashboard data
+            if not STATE["config"].get("show_stats", True):
+                self._json({"success": True, "enabled": False})
+                return
             try:
                 dl_dir = STATE["config"].get("download_dir") or DEFAULT_DOWNLOAD_DIR
-                library = self._scan_library(dl_dir)
-                
-                # Calculate stats
-                total_episodes = len(library)
-                total_size_mb = sum(ep.get("size_mb", 0) for ep in library)
-                total_size_gb = round(total_size_mb / 1024, 2)
-                
-                # Get download history
-                history = QUEUE.get_history_list()
-                this_week_downloads = len([h for h in history if h.get("finished_at") and (time.time() - h["finished_at"]) < 7 * 24 * 3600])
-                
-                self._json({
-                    "success": True,
-                    "stats": {
-                        "total_episodes": total_episodes,
-                        "total_size_gb": total_size_gb,
-                        "this_week_downloads": this_week_downloads,
-                        "download_dir": dl_dir
-                    }
-                })
+                stats = get_folder_stats(dl_dir)
+                self._json({"success": True, "enabled": True, "stats": stats})
             except Exception as e:
                 logger.error("Stats fetch failed: %s", e)
                 self._json({"success": False, "error": str(e)}, 500)
@@ -1329,7 +1363,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/config":
             with LOCK:
                 disk_cfg = load_config()
-                for k in ("video_quality", "audio_quality", "audio_lang", "subs_lang", "force_download", "download_dir", "workers", "enable_hedging", "enable_resume", "enable_logging", "bitrate_mode", "enable_antiratelimit", "antiratelimit_delay", "antiratelimit_jitter", "antiratelimit_reduce_threads", "audio_only_format", "audio_fallback"):
+                for k in ("video_quality", "audio_quality", "audio_lang", "subs_lang", "force_download", "download_dir", "workers", "enable_hedging", "enable_resume", "enable_logging", "bitrate_mode", "enable_antiratelimit", "antiratelimit_delay", "antiratelimit_jitter", "antiratelimit_reduce_threads", "audio_only_format", "audio_fallback", "show_stats"):
                     if k in data:
                         val = data[k]
                         if k == "download_dir":
@@ -1353,7 +1387,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 val = max(2, min(15, int(val)))
                             except (TypeError, ValueError):
                                 val = 5
-                        elif k in ("enable_hedging", "enable_resume", "force_download", "enable_logging", "enable_antiratelimit", "antiratelimit_reduce_threads", "audio_fallback"):
+                        elif k in ("enable_hedging", "enable_resume", "force_download", "enable_logging", "enable_antiratelimit", "antiratelimit_reduce_threads", "audio_fallback", "show_stats"):
                             val = bool(val)
                         elif k == "audio_only_format":
                             val = str(val or "mka").lower().strip()

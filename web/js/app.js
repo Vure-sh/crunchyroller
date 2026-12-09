@@ -356,25 +356,6 @@ async function api(endpoint, payload = null) {
   }
 }
 
-// Load stats
-async function loadStats() {
-  try {
-    const res = await api('/api/stats');
-    if (res.success && res.stats) {
-      document.getElementById('stat-episodes').textContent = res.stats.total_episodes;
-      document.getElementById('stat-size').textContent = `${res.stats.total_size_gb} GB`;
-      document.getElementById('stat-week').textContent = res.stats.this_week_downloads;
-    }
-  } catch (e) {
-    console.error('Failed to load stats:', e);
-  }
-}
-
-// Load stats on page load
-window.addEventListener('DOMContentLoaded', () => {
-  loadStats();
-});
-
 // init app state on page load
 window.addEventListener('DOMContentLoaded', async () => {
   ddVideo = new CheckboxDropdown('dd-video', 'vq', VIDEO_OPTIONS, '1080p', () => saveCfg(), false);
@@ -548,6 +529,12 @@ function applyState(state) {
       audioFallback.checked = Boolean(state.config.audio_fallback);
     }
 
+    const showStats = document.getElementById('show-stats');
+    if (showStats && state.config.show_stats !== undefined) {
+      showStats.checked = Boolean(state.config.show_stats);
+    }
+    applyStatsVisibility(state.config.show_stats !== false);
+
     if (state.config.workers !== undefined) {
       const slider = document.getElementById('workers-slider');
       if (slider) {
@@ -709,6 +696,25 @@ async function loginCredentials() {
   }
 }
 
+// stats card: only fetched while the setting is on, and only on show / folder change
+let statsShown = false;
+let statsDir = null;
+function applyStatsVisibility(on) {
+  const card = document.getElementById('stats-card');
+  if (!card) return;
+  card.style.display = on ? '' : 'none';
+  if (on && !statsShown) loadStats();
+  statsShown = on;
+}
+async function loadStats() {
+  statsDir = (document.getElementById('download-dir') || {}).value || '';
+  const res = await api('/api/stats');
+  if (!res || !res.success || !res.stats) return;
+  document.getElementById('stat-episodes').textContent = res.stats.total_episodes;
+  document.getElementById('stat-size').textContent = `${res.stats.total_size_gb} GB`;
+  document.getElementById('stat-week').textContent = res.stats.this_week_downloads;
+}
+
 // save quality / language dropdowns, workers, resume, logging & download directory
 async function saveCfg() {
   const vqVal = ddVideo ? ddVideo.value : (document.getElementById('vq')?.value || '1080p');
@@ -720,6 +726,7 @@ async function saveCfg() {
   const resumeVal = Boolean(document.getElementById('enable-resume')?.checked);
   const loggingVal = Boolean(document.getElementById('enable-logging')?.checked);
   const audioFallbackVal = Boolean(document.getElementById('audio-fallback')?.checked ?? true);
+  const showStatsVal = Boolean(document.getElementById('show-stats')?.checked ?? true);
   const bitrateVal = ddBitrate ? ddBitrate.value : (document.getElementById('bitrate-mode')?.value || 'highest');
   const audioFormatVal = ddAudioFormat ? ddAudioFormat.value : (document.getElementById('audio-only-format')?.value || 'mka');
 
@@ -742,6 +749,7 @@ async function saveCfg() {
     enable_resume: resumeVal,
     enable_logging: loggingVal,
     audio_fallback: audioFallbackVal,
+    show_stats: showStatsVal,
     bitrate_mode: bitrateVal,
     audio_only_format: audioFormatVal,
     enable_antiratelimit: enableAntiRateLimit,
@@ -749,6 +757,9 @@ async function saveCfg() {
     antiratelimit_jitter: arJitterVal,
     antiratelimit_reduce_threads: arReduceThreads,
   });
+
+  applyStatsVisibility(showStatsVal);
+  if (showStatsVal && statsShown && dlDirVal.trim() !== (statsDir || '').trim()) loadStats();
 
   updateAntiRateLimitPreview();
   updateQuickFormatBar();

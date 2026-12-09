@@ -86,25 +86,6 @@
       <!-- ============================================== -->
       <div id="tab-dashboard" class="tab-pane active">
 
-        <!-- Stats Card -->
-        <div class="card" id="stats-card">
-          <div class="card-label">statistics</div>
-          <div class="stats-grid">
-            <div class="stat-item">
-              <div class="stat-value" id="stat-episodes">0</div>
-              <div class="stat-label">episodes</div>
-            </div>
-            <div class="stat-item">
-              <div class="stat-value" id="stat-size">0 GB</div>
-              <div class="stat-label">storage</div>
-            </div>
-            <div class="stat-item">
-              <div class="stat-value" id="stat-week">0</div>
-              <div class="stat-label">this week</div>
-            </div>
-          </div>
-        </div>
-
         <!-- Card 1: Session / Auth -->
         <div class="card" id="session-card">
           <div class="card-label">session</div>
@@ -172,6 +153,25 @@
               <input type="text" id="download-dir" placeholder="default: anime/ (or choose custom)" onchange="saveCfg()">
               <button class="btn-s" id="browse-dir-btn" onclick="browseDirectory()">browse</button>
               <button class="btn-s" id="open-dir-btn" onclick="openDownloadFolder()" title="Open download folder in file manager">open</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Stats card (toggle: settings > show statistics) -->
+        <div class="card" id="stats-card" style="display:none;">
+          <div class="card-label">statistics</div>
+          <div class="stats-grid">
+            <div class="stat-item">
+              <div class="stat-value" id="stat-episodes">-</div>
+              <div class="stat-label">episodes</div>
+            </div>
+            <div class="stat-item">
+              <div class="stat-value" id="stat-size">-</div>
+              <div class="stat-label">storage</div>
+            </div>
+            <div class="stat-item">
+              <div class="stat-value" id="stat-week">-</div>
+              <div class="stat-label">this week</div>
             </div>
           </div>
         </div>
@@ -353,6 +353,16 @@
               <div class="toggle-text-wrap">
                 <div class="toggle-title">audio language fallback</div>
                 <div class="toggle-desc">Fall back to original audio (Japanese) if selected dub is missing. If turned off, unavailable episodes are skipped.</div>
+              </div>
+            </label>
+          </div>
+
+          <div class="setting-toggle-card" style="margin-top: 16px;">
+            <label class="check-row" for="show-stats">
+              <input type="checkbox" id="show-stats" checked onchange="saveCfg()">
+              <div class="toggle-text-wrap">
+                <div class="toggle-title">show statistics</div>
+                <div class="toggle-desc">Show episode count, storage used and downloads this week on the dashboard. Off means the card is hidden and nothing is scanned.</div>
               </div>
             </label>
           </div>
