@@ -296,9 +296,9 @@ def list_library(root: str, limit: int = 2000) -> Dict[str, Any]:
     progress = _load_progress()
     items: List[Dict[str, Any]] = []
     errors: List[Dict[str, str]] = []
-    with concurrent_futures.ThreadPoolExecutor(max_workers=4) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
         future_map = {executor.submit(_format_item, root_real, path, progress): path for path in candidates}
-        for future in concurrent_futures.as_completed(future_map):
+        for future in concurrent.futures.as_completed(future_map):
             path = future_map[future]
             try:
                 items.append(future.result())
