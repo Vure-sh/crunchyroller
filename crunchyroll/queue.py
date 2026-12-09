@@ -304,6 +304,10 @@ class DownloadQueue:
         self.track_pct: float = 0.0
         self.overall_pct: float = 0.0
         self.complete_file: bool = False
+        # ETA for the whole batch, from how fast overall_pct has been moving
+        self._eta_samples: deque = deque()  # (monotonic time, overall_pct), unpaused only
+        self._eta_val: Optional[float] = None
+        self._eta_at: float = 0.0
         self.log_messages: List[str] = []
 
         # Batch counts for progress tracking
@@ -531,6 +535,7 @@ class DownloadQueue:
                 self.total_batch_count = 1
                 self.last_status = "running"
                 self.overall_pct = 0.0
+                self._eta_reset()
                 self.cancel_event.clear()
                 self.pause_event.set()
                 self.cancel_all_flag = False
@@ -754,10 +759,55 @@ class DownloadQueue:
             self._trigger_save()
             return count
 
+    def _eta_reset(self):
+        self._eta_samples.clear()
+        self._eta_val = None
+
+    def _eta_freeze(self):
+        """Pause: keep what was left at this moment; the clock restarts on resume."""
+        self._eta_samples.clear()
+        if self._eta_val is not None:
+            left = self._eta_val - (time.monotonic() - self._eta_at)
+            self._eta_val = left if left >= 1 else None
+            self._eta_at = time.monotonic()
+
+    def _eta_update(self, pct: float, track: str, steady: bool):
+        """Called with self.lock held, on each progress callback while not paused."""
+        now = time.monotonic()
+        # the bar moves at a different pace per track (audio is a small slice of it), so
+        # measure the rate inside one track only; also restart on a new batch
+        if self._eta_samples and pct < self._eta_samples[-1][1] - 0.05:
+            self._eta_val = None  # new batch
+            self._eta_samples.clear()
+        if track != getattr(self, "_eta_track", None):
+            self._eta_samples.clear()  # keep the last ETA counting down meanwhile
+        self._eta_track = track
+        if not steady:
+            return  # audio slice / muxing: the rest of the bar moves at a different pace
+        self._eta_samples.append((now, pct))
+        while self._eta_samples and now - self._eta_samples[0][0] > 15:
+            self._eta_samples.popleft()
+        t0, p0 = self._eta_samples[0]
+        span, gain = now - t0, pct - p0
+        # too early to mean anything: need >=3% done, 8s of data and some movement
+        if pct < 3.0 or span < 8.0 or gain <= 0:
+            return
+        eta = (100.0 - pct) / (gain / span)
+        self._eta_val, self._eta_at = (eta if eta < 86400 else None), now
+
+    def get_eta_seconds(self) -> Optional[int]:
+        """Seconds left for the whole batch, counting down between updates; None if unknown."""
+        with self.lock:
+            if self._eta_val is None or time.monotonic() - self._eta_at > 45:
+                return None
+            left = self._eta_val - (time.monotonic() - self._eta_at)
+            return int(left) if left >= 1 else None
+
     def pause(self):
         """Pause active download."""
         self.pause_event.clear()
         with self.lock:
+            self._eta_freeze()
             if self.active_job and self.active_job.status == "running":
                 self.active_job.status = "paused"
             self.speed = "paused"
@@ -768,6 +818,7 @@ class DownloadQueue:
         """Resume paused download."""
         self.pause_event.set()
         with self.lock:
+            self._eta_at = time.monotonic()  # paused time must not count as download time
             if self.active_job and self.active_job.status == "paused":
                 self.active_job.status = "running"
             self.last_status = "running"
@@ -802,6 +853,7 @@ class DownloadQueue:
             self.last_status = "canceled"
             self.speed = ""
             self.track = "canceled"
+            self._eta_reset()
             if self.active_job:
                 self.active_job.status = "canceled"
         self.cancel_event.set()
@@ -893,6 +945,7 @@ class DownloadQueue:
                 "segs_done": self.current_seg,
                 "segs_total": self.total_segs,
                 "speed": self.speed,
+                "eta_seconds": self.get_eta_seconds() if status == "running" else None,
                 "overall_pct": overall_pct,
                 "track_pct": track_pct,
                 "ep_idx": ep_idx,
@@ -965,6 +1018,10 @@ class DownloadQueue:
             self.track_pct = round(within_ep * 100.0, 1) if "mux" not in track_type else 98.0
             self.overall_pct = min(overall, cap)
             self.complete_file = complete_file
+            if is_paused:
+                self._eta_freeze()
+            else:
+                self._eta_update(self.overall_pct, display_track, display_track == "video" or "audio-only" in track_type)
             if is_paused:
                 job.status = "paused"
                 self.last_status = "paused"
@@ -1167,6 +1224,7 @@ class DownloadQueue:
                     if len(self.history) > self.max_history:
                         self.history.pop(0)
                     self._prune_all_items_map()
+                    self._eta_reset()  # batch size changed, measure again
                     self.total_batch_count = max(
                         self.completed_batch_count,
                         self.total_batch_count - 1,
@@ -1188,6 +1246,7 @@ class DownloadQueue:
                         if len(self.history) > self.max_history:
                             self.history.pop(0)
                         self._prune_all_items_map()
+                        self._eta_reset()  # batch size changed, measure again
                         if not self.cancel_all_flag:
                             # Shrink total batch volume for canceled episode
                             self.total_batch_count = max(
@@ -1212,6 +1271,7 @@ class DownloadQueue:
                         if len(self.history) > self.max_history:
                             self.history.pop(0)
                         self._prune_all_items_map()
+                        self._eta_reset()  # batch size changed, measure again
                         tot_batch = max(1, self.total_batch_count)
                         self.overall_pct = round((self.completed_batch_count / tot_batch) * 100, 1)
                         if len(self.queue) > 0:
