@@ -2708,21 +2708,7 @@ function updateProgressPanel(dl) {
     segsEl.textContent = '';
   }
 
-  document.getElementById('dl-speed').textContent = dl.speed || '';
-  
-  // Add ETA display
-  const etaEl = document.getElementById('dl-eta');
-  if (etaEl && dl.eta_seconds !== undefined && dl.eta_seconds > 0) {
-    const etaMinutes = Math.floor(dl.eta_seconds / 60);
-    const etaSeconds = Math.floor(dl.eta_seconds % 60);
-    if (etaMinutes > 0) {
-      etaEl.textContent = `${etaMinutes}m ${etaSeconds}s remaining`;
-    } else {
-      etaEl.textContent = `${etaSeconds}s remaining`;
-    }
-  } else if (etaEl) {
-    etaEl.textContent = '';
-  }
+  document.getElementById('dl-speed').textContent = (dl.speed || '') + (dl.eta_seconds ? ` \u00b7 ${fmtEta(dl.eta_seconds)} left` : '');
 
   const logBox = document.getElementById('log');
   if (dl.log && dl.log.length) {
@@ -6045,3 +6031,8 @@ setInterval(async () => {
     } catch (_) {}
   }
 }, 10000);
+
+function fmtEta(s) {
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  return h ? `${h}h ${m}m` : m ? `${m}m ${String(sec).padStart(2, '0')}s` : `${sec}s`;
+}

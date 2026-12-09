@@ -1088,6 +1088,7 @@ hr.div {
   font-weight: 600;
   min-width: 80px;
   text-align: right;
+  white-space: nowrap;
 }
 .dl-ep-name {
   font-size: 0.82rem;
