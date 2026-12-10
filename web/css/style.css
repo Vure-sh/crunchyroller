@@ -5083,3 +5083,61 @@ button.autodl-header-status:focus-visible {
   .library-season-grid { grid-template-columns: repeat(auto-fill, minmax(146px, 1fr)); gap: 10px; }
   .library-series-title { font-size: 0.86rem; }
 }
+
+/* ---------------------------------------------------------------
+   UI customization: performance mode
+   - kills every animation/transition
+   - removes blur/backdrop-filter (expensive on GPUs)
+   - flattens all surfaces to a unified black background
+--------------------------------------------------------------- */
+html.ui-perf,
+html.ui-perf body {
+  background: #000 !important;
+  background-image: none !important;
+}
+
+html.ui-perf *,
+html.ui-perf *::before,
+html.ui-perf *::after {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html.ui-perf #particles {
+  display: none !important;
+}
+
+/* unified black surfaces */
+html.ui-perf header,
+html.ui-perf body,
+html.ui-perf .card,
+html.ui-perf .tab-pane,
+html.ui-perf .modal-backdrop,
+html.ui-perf .modal-dialog,
+html.ui-perf .select-btn,
+html.ui-perf .select-menu,
+html.ui-perf .setting-toggle-card,
+html.ui-perf .cache-cleaner-box,
+html.ui-perf .queue-item,
+html.ui-perf .history-item,
+html.ui-perf .library-card,
+html.ui-perf .browse-card,
+html.ui-perf .stat-card,
+html.ui-perf .subpage-header {
+  background: #000 !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+
+/* kill decorative glows that re-paint every frame */
+html.ui-perf .badge-update,
+html.ui-perf .update-pulse,
+html.ui-perf .brand,
+html.ui-perf .nav-tab,
+html.ui-perf .btn-s {
+  box-shadow: none !important;
+  text-shadow: none !important;
+}

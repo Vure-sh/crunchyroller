@@ -7,6 +7,7 @@ let ddAudio = null;
 let ddSubs = null;
 let ddBitrate = null;
 let ddAudioFormat = null;
+let ddUiMode = null;
 let libraryItems = [];
 let libraryVisibleItems = [];
 let libraryLoaded = false;
@@ -69,6 +70,11 @@ const AUDIO_QUAL_OPTIONS = [
 const BITRATE_OPTIONS = [
   { val: 'highest', label: 'highest (default)' },
   { val: 'lowest', label: 'data saver (lowest)' }
+];
+
+const UI_MODE_OPTIONS = [
+  { val: 'default', label: 'default (animations + effects)' },
+  { val: 'perf', label: 'performance (no animations, black background)' }
 ];
 
 const AUDIO_OPTIONS = [
@@ -831,8 +837,37 @@ async function closeLibraryPlayer() {
   if (panel) panel.style.display = 'none';
 }
 
+// UI customization: default vs performance mode (stored locally, no backend round-trip)
+const UI_MODE_KEY = 'cr-ui-mode';
+function getUiMode() {
+  try {
+    return localStorage.getItem(UI_MODE_KEY) === 'perf' ? 'perf' : 'default';
+  } catch (e) {
+    return 'default';
+  }
+}
+function applyUiMode(mode, save) {
+  const perf = mode === 'perf';
+  document.documentElement.classList.toggle('ui-perf', perf);
+  if (window.CrParticles) {
+    if (perf) {
+      window.CrParticles.stop();
+    } else {
+      window.CrParticles.start();
+    }
+  }
+  if (save) {
+    try {
+      localStorage.setItem(UI_MODE_KEY, perf ? 'perf' : 'default');
+    } catch (e) {}
+  }
+}
+
 // init app state on page load
 window.addEventListener('DOMContentLoaded', async () => {
+  applyUiMode(getUiMode(), false);
+  ddUiMode = new CheckboxDropdown('dd-ui-mode', 'ui-mode', UI_MODE_OPTIONS, getUiMode(), (val) => applyUiMode(val, true), false);
+  ddUiMode.setValue(getUiMode(), false);
   ddVideo = new CheckboxDropdown('dd-video', 'vq', VIDEO_OPTIONS, '1080p', () => saveCfg(), false);
   ddAudioQual = new CheckboxDropdown('dd-audio-qual', 'aq', AUDIO_QUAL_OPTIONS, '192k', () => saveCfg(), false);
   ddAudio = new CheckboxDropdown('dd-audio', 'al', AUDIO_OPTIONS, 'ja-JP', () => saveCfg(), true);
