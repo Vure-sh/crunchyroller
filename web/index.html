@@ -7,7 +7,7 @@
   <link rel="icon" type="image/png" href="/favicon.png?v=3.8.1">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/css/style.css?v=3.8.5">
+  <link rel="stylesheet" href="/css/style.css?v=local-library-1">
 </head>
 <body>
 
@@ -25,6 +25,13 @@
         </svg>
         <span class="nav-tab-label">dashboard</span>
       </button>
+      <button class="nav-tab" data-tab="library" data-tooltip="my library" onclick="switchTab('library')">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+          <path d="m10 9 5 3-5 3z"></path>
+        </svg>
+        <span class="nav-tab-label">my library</span>
+      </button>
       <button class="nav-tab" data-tab="browse" data-tooltip="recently added" onclick="switchTab('browse')">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <rect x="3" y="3" width="7" height="7"></rect>
@@ -39,15 +46,6 @@
           <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
         </svg>
         <span class="nav-tab-label">watchlist</span>
-      </button>
-      <button class="nav-tab" data-tab="library" data-tooltip="library" onclick="switchTab('library')">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="2" y="4" width="20" height="16" rx="2"></rect>
-          <line x1="7" y1="4" x2="7" y2="20"></line>
-          <line x1="17" y1="4" x2="17" y2="20"></line>
-          <line x1="2" y1="12" x2="22" y2="12"></line>
-        </svg>
-        <span class="nav-tab-label">library</span>
       </button>
       <button class="nav-tab" data-tab="autodl" data-tooltip="auto-dl" onclick="switchTab('autodl')">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -528,6 +526,74 @@
       </div>
 
       <!-- ============================================== -->
+      <!-- TAB: LOCAL LIBRARY + BROWSER PLAYER             -->
+      <!-- ============================================== -->
+      <div id="tab-library" class="tab-pane" style="display:none;">
+        <div class="card library-card">
+          <div class="card-label-row library-header">
+            <div>
+              <div class="card-label">my library</div>
+              <div class="library-subtitle">Watch downloaded episodes on this device or your home network.</div>
+            </div>
+            <div class="library-toolbar">
+              <div class="catalog-search-wrap library-search-wrap">
+                <svg class="catalog-search-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <circle cx="11" cy="11" r="8"></circle>
+                  <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                </svg>
+                <input type="text" id="library-search" class="catalog-filter-input" placeholder="search your library..." oninput="filterLibrary(this.value)" autocomplete="off">
+              </div>
+              <button type="button" class="btn-s" id="library-refresh-btn" onclick="loadLibrary(true)">
+                <span>refresh</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="library-loading" class="library-message" style="display:none;">Scanning your download folder…</div>
+          <div id="library-error" class="catalog-error" style="display:none;"></div>
+          <div id="library-empty" class="library-empty" style="display:none;">
+            <div class="library-empty-icon">▶</div>
+            <div class="library-empty-title">Your library is waiting</div>
+            <div>Downloaded video episodes in your configured download folder will appear here.</div>
+            <button type="button" class="btn-s" onclick="switchTab('settings')">check download folder</button>
+          </div>
+
+          <section id="library-player-panel" class="library-player-panel" style="display:none;" aria-label="Episode player">
+            <div class="library-player-heading">
+              <div class="library-player-title-wrap">
+                <div class="library-player-kicker" id="library-player-series"></div>
+                <h2 id="library-player-title">Episode</h2>
+                <div class="library-player-status" id="library-player-status">Preparing playback…</div>
+              </div>
+              <button type="button" class="btn-s library-close-player" onclick="closeLibraryPlayer()" aria-label="Close player">close</button>
+            </div>
+            <div class="library-video-frame">
+              <video id="library-video" controls playsinline preload="metadata"></video>
+              <div id="library-player-overlay" class="library-player-overlay" style="display:none;">
+                <div class="spinner"></div>
+                <span>Preparing your stream…</span>
+                <small>First play can take a moment while audio and subtitles are prepared.</small>
+              </div>
+            </div>
+            <div class="library-player-controls">
+              <label class="library-track-control">audio <select id="library-audio-select" disabled><option>Loading tracks…</option></select></label>
+              <label class="library-track-control">subtitles <select id="library-subtitle-select" disabled><option value="-1">off</option></select></label>
+              <div class="library-next-actions">
+                <button type="button" class="btn-s" onclick="playAdjacentLibraryItem(-1)">previous</button>
+                <button type="button" class="btn-s btn-pri" onclick="playAdjacentLibraryItem(1)">next episode</button>
+              </div>
+            </div>
+          </section>
+
+          <div class="library-results-row">
+            <span id="library-count">0 episodes</span>
+            <span id="library-scan-note"></span>
+          </div>
+          <div id="library-list" class="library-grid"></div>
+        </div>
+      </div>
+
+      <!-- ============================================== -->
       <!-- TAB 2: CATALOG (BROWSE API)                    -->
       <!-- ============================================== -->
       <div id="tab-browse" class="tab-pane" style="display:none;">
@@ -799,18 +865,6 @@
       <!-- ============================================== -->
       <!-- TAB 5: DEDICATED AUTO-DL / WATCHER VIEW        -->
       <!-- ============================================== -->
-      <div id="tab-library" class="tab-pane" style="display:none;">
-        <div class="card" id="library-card">
-          <div class="card-label-row">
-            <div class="card-label">library</div>
-            <button type="button" class="btn-s" id="library-refresh-btn" title="Rescan the download folder">refresh</button>
-          </div>
-          <div class="library-summary" id="library-summary"></div>
-          <div class="library-list" id="library-list"></div>
-          <div class="catalog-empty" id="library-empty" style="display:none;">nothing downloaded yet — files in your download folder show up here.</div>
-        </div>
-      </div>
-
       <div id="tab-autodl" class="tab-pane" style="display:none;">
         <div class="card" id="autodl-card">
           <!-- Header row -->
@@ -1032,42 +1086,9 @@
     </div>
   </div>
 
-  <div id="library-player" class="lib-player" style="display:none;">
-    <div class="lib-player-panel" tabindex="-1">
-      <div class="lib-player-head">
-        <div class="lib-player-title" id="lib-player-title"></div>
-        <button type="button" class="btn-s" id="lib-player-close">close</button>
-      </div>
-      <video id="lib-player-video" playsinline preload="metadata"></video>
-      <div class="lib-player-error" id="lib-player-error" role="status">
-        <span id="lib-player-error-text"></span>
-        <button type="button" class="lib-retry" id="lib-retry-btn">try again</button>
-      </div>
-      <div class="lib-player-controls">
-        <button type="button" class="lib-ctrl" id="lib-play-btn" title="play / pause" aria-label="play or pause">
-          <svg class="lib-ico-play" width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 21 12 6 21"></polygon></svg>
-          <svg class="lib-ico-pause" width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>
-        </button>
-        <div class="lib-time" id="lib-time-current">0:00</div>
-        <div class="lib-scrub" id="lib-scrub" role="slider" tabindex="0" aria-label="seek" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="0:00">
-          <div class="lib-scrub-fill" id="lib-scrub-fill"></div>
-          <div class="lib-scrub-knob" id="lib-scrub-knob"></div>
-        </div>
-        <div class="lib-time" id="lib-time-total">0:00</div>
-        <button type="button" class="lib-ctrl" id="lib-mute-btn" title="mute" aria-label="mute">
-          <svg class="lib-ico-vol" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M18.5 5.5a9 9 0 0 1 0 13"></path></svg>
-          <svg class="lib-ico-muted" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><line x1="22" y1="9" x2="16" y2="15"></line><line x1="16" y1="9" x2="22" y2="15"></line></svg>
-        </button>
-        <input type="range" class="lib-volume" id="lib-volume" min="0" max="100" value="100" step="1" aria-label="volume">
-        <button type="button" class="lib-ctrl" id="lib-fs-btn" title="fullscreen" aria-label="fullscreen">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3"></path><path d="M16 3h3a2 2 0 0 1 2 2v3"></path><path d="M16 21h3a2 2 0 0 0 2-2v-3"></path><path d="M8 21H5a2 2 0 0 1-2-2v-3"></path></svg>
-        </button>
-      </div>
-    </div>
-  </div>
-
   <div id="toast"></div>
   <script src="/js/particles.js?v=3.8.1"></script>
-  <script src="/js/app.js?v=3.8.5"></script>
+  <script src="/js/hls.min.js?v=1.7.4"></script>
+  <script src="/js/app.js?v=local-library-1"></script>
 </body>
 </html>

@@ -1,19 +1,22 @@
 import concurrent.futures
+import hashlib
 import http.server
 import json
 import logging
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 import webbrowser
 
 from crunchyroll import __version__
+from crunchyroll import anime_meta
 from crunchyroll.logger import get_default_log_dir, get_log_path, is_logging_enabled, set_logging_enabled, setup_logging
 from crunchyroll.version import check_for_updates, get_github_stars
 
@@ -65,9 +68,17 @@ from crunchyroll.api import (
     purge_orphan_streams,
     search_series,
 )
-from crunchyroll.auth import DATA_DIR, load_config, save_config
+from crunchyroll.auth import load_config, save_config
 from crunchyroll.downloader import download_episode
 from crunchyroll.http_client import CrunchyrollHttpClient
+from crunchyroll.auth import DATA_DIR
+from crunchyroll.library import (
+    PLAYBACK_MANAGER,
+    VIDEO_EXTENSIONS,
+    _probe_media,
+    list_library,
+    record_playback_progress,
+)
 from crunchyroll.queue import DownloadQueue
 from crunchyroll.session_pool import ConcurrencyConfig
 from crunchyroll.state_store import StateStore
@@ -661,213 +672,126 @@ def _origin_allowed(hostname: Optional[str]) -> bool:
 
 
 # http request handler
-# --- downloaded-files library ------------------------------------------------
-_VIDEO_EXTENSIONS = (".mkv", ".mp4")
-_LIBRARY_CACHE: Dict[str, Any] = {"signature": None, "items": [], "durations": {}, "probing": False}
-_LIBRARY_LOCK = threading.Lock()
-_LIBRARY_STATE_FILE = os.path.join(DATA_DIR, "library_state.json")
-_TEMP_SUFFIXES = (".tmp", ".part", ".aria2", ".crdownload", ".download")
-_POSITION_LOCK = threading.RLock()
-_RESUME_MIN_SECONDS = 5.0
-_RESUME_END_SECONDS = 8.0
-_MAX_SAVED_POSITIONS = 2000
-_MAX_SAVED_DURATIONS = 5000
-_LIBRARY_PROBE_LOCK = threading.Lock()
-_LIBRARY_PROBE_RUNNING: Dict[str, Any] = {"signature": None}
+_LIBRARY_ART_DIR = os.path.join(DATA_DIR, "library_art")
+_LIBRARY_ART_LOCK = threading.Lock()
+_LIBRARY_ART_BUSY: set = set()
 
 
-def _is_temp_file(name: str) -> bool:
-    """True for half-written files: the downloader writes `<name>.tmp.mkv` before renaming."""
-    lower = name.lower()
-    return ".tmp." in lower or any(lower.endswith(suffix) for suffix in _TEMP_SUFFIXES)
+def _library_art_name(rel: str, size: int, mtime: int) -> str:
+    digest = hashlib.sha1(f"{rel}:{size}:{mtime}".encode("utf-8")).hexdigest()
+    return digest[:24] + ".jpg"
 
 
-def _load_state() -> Dict[str, Any]:
-    """Saved playback positions and known durations. Missing or corrupt file just starts empty."""
-    try:
-        with open(_LIBRARY_STATE_FILE, "r", encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError):
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
-    if not isinstance(data.get("positions"), dict):
-        data["positions"] = {}
-    if not isinstance(data.get("durations"), dict):
-        data["durations"] = {}
-    return data
-
-
-def _write_state(state: Dict[str, Any]) -> None:
-    positions = state.get("positions") or {}
-    if len(positions) > _MAX_SAVED_POSITIONS:
-        ordered = sorted(positions.items(), key=lambda kv: (kv[1] or {}).get("updated", 0))
-        positions = dict(ordered[-_MAX_SAVED_POSITIONS:])
-    durations = state.get("durations") or {}
-    if len(durations) > _MAX_SAVED_DURATIONS:
-        ordered = sorted(durations.items(), key=lambda kv: (kv[1] or {}).get("updated", 0))
-        durations = dict(ordered[-_MAX_SAVED_DURATIONS:])
-    directory = os.path.dirname(os.path.abspath(_LIBRARY_STATE_FILE)) or "."
-    temp_path = os.path.join(directory, f".library_state.json.tmp.{os.getpid()}")
-    try:
-        os.makedirs(directory, exist_ok=True)
-        with open(temp_path, "w", encoding="utf-8") as handle:
-            json.dump({"version": 1, "positions": positions, "durations": durations}, handle, indent=2)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp_path, _LIBRARY_STATE_FILE)
-    except OSError as exc:
-        logger.warning("Could not save library state: %s", exc)
-        if os.path.exists(temp_path):
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
-
-
-def _saved_position(positions: Dict[str, Any], rel: str) -> float:
-    saved = positions.get(rel) or {}
-    try:
-        return round(float(saved.get("position") or 0), 1)
-    except (TypeError, ValueError):
-        return 0.0
-
-
-def _record_position(rel: str, position: float, duration: float) -> float:
-    """Store a playback position, or clear it when the episode is barely started or finished."""
-    rel = (rel or "").replace("\\", "/").strip().lstrip("/")
-    if not rel or ".." in rel.split("/"):
-        return 0.0
-    with _POSITION_LOCK:
-        state = _load_state()
-        positions = state["positions"]
-        finished = duration > 0 and position >= max(0.0, duration - _RESUME_END_SECONDS)
-        if position <= _RESUME_MIN_SECONDS or finished:
-            positions.pop(rel, None)
-            saved = 0.0
-        else:
-            positions[rel] = {
-                "position": round(float(position), 1),
-                "duration": round(float(duration), 1),
-                "updated": int(time.time()),
-            }
-            saved = positions[rel]["position"]
-        _write_state(state)
-    return saved
-
-
-def _start_background_probe(dl_dir: str, signature, missing) -> None:
-    """Probe missing durations off the request path so a big library lists immediately."""
-    key = tuple((rel, size, mtime) for rel, size, mtime in signature)
-    with _LIBRARY_PROBE_LOCK:
-        if _LIBRARY_PROBE_RUNNING["signature"] == key:
-            return
-        _LIBRARY_PROBE_RUNNING["signature"] = key
-
-    def run():
-        probed: Dict[str, Tuple[int, int, float]] = {}
-        try:
-            workers = min(16, max(4, (os.cpu_count() or 4) * 2))
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = {
-                    pool.submit(_probe_duration, os.path.join(dl_dir, rel), size, mtime): (rel, size, mtime)
-                    for rel, size, mtime in missing
-                }
-                for future in concurrent.futures.as_completed(futures):
-                    rel, size, mtime = futures[future]
-                    try:
-                        probed[rel] = (size, mtime, future.result())
-                    except Exception:
-                        probed[rel] = (size, mtime, 0.0)
-            with _POSITION_LOCK:
-                state = _load_state()
-                durations = state["durations"]
-                known = {rel for rel, _size, _mtime in signature}
-                for rel in list(durations):
-                    if rel not in known:
-                        durations.pop(rel, None)
-                now = int(time.time())
-                for rel, size, mtime in signature:
-                    if rel in probed:
-                        psize, pmtime, value = probed[rel]
-                        durations[rel] = {
-                            "size": psize,
-                            "mtime": pmtime,
-                            "duration": round(value, 1),
-                            "updated": now,
-                        }
-                _write_state(state)
-        except Exception as exc:
-            logger.warning("Background duration probe failed: %s", exc)
-        finally:
-            with _LIBRARY_PROBE_LOCK:
-                _LIBRARY_PROBE_RUNNING["signature"] = None
-            with _LIBRARY_LOCK:
-                _LIBRARY_CACHE["signature"] = None
-
-    threading.Thread(target=run, daemon=True, name="library-probe").start()
-
-
-def _library_signature(dl_dir: str):
-    """Cheap fingerprint of the download folder: relative path, size and mtime.
-
-    Skips half-written downloads, empty files and anything a symlink points at
-    outside the download folder (the stream endpoint would refuse it anyway).
-    """
-    entries = []
-    real_root = os.path.realpath(dl_dir)
-    for current, dirs, files in os.walk(dl_dir):
-        dirs[:] = [d for d in dirs if not d.startswith(".")]
-        for name in files:
-            if not name.lower().endswith(_VIDEO_EXTENSIONS) or _is_temp_file(name):
-                continue
-            full = os.path.join(current, name)
-            try:
-                st = os.stat(full)
-            except OSError:
-                continue
-            if st.st_size <= 0:
-                continue
-            try:
-                if os.path.commonpath([real_root, os.path.realpath(full)]) != real_root:
-                    continue
-            except ValueError:
-                continue
-            entries.append((os.path.relpath(full, dl_dir), st.st_size, int(st.st_mtime)))
-    entries.sort()
-    return tuple(entries)
-
-
-def _probe_duration(path: str, size: int, mtime: int) -> float:
-    """ffprobe duration, memoised per (path, size, mtime) so rescans never re-probe."""
-    key = (path, size, mtime)
-    with _LIBRARY_LOCK:
-        cached = _LIBRARY_CACHE["durations"].get(key)
-    if cached is not None:
-        return cached
-    duration = 0.0
+def _cover_art_stream(path: str) -> Optional[int]:
+    """Stream index of an embedded cover image, when the file carries one."""
     try:
         result = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-             "-of", "default=noprint_wrappers=1:nokey=1", path],
-            capture_output=True, text=True, timeout=5,
+            ["ffprobe", "-v", "error", "-show_entries",
+             "stream=index,codec_type:stream_disposition=attached_pic", "-of", "json", path],
+            capture_output=True, text=True, timeout=15,
         )
-        if result.returncode == 0:
-            duration = float(result.stdout.strip() or 0)
+        streams = json.loads(result.stdout or "{}").get("streams") or []
     except (OSError, ValueError, subprocess.SubprocessError):
-        duration = 0.0
-    with _LIBRARY_LOCK:
-        _LIBRARY_CACHE["durations"][key] = duration
-    return duration
+        return None
+    for stream in streams:
+        if (stream.get("disposition") or {}).get("attached_pic"):
+            try:
+                return int(stream.get("index"))
+            except (TypeError, ValueError):
+                return None
+    return None
 
 
-def _library_sort_key(item: Dict[str, Any]):
-    return (
-        item["series"].lower(),
-        item["season"] if item["season"] is not None else 0,
-        item["episode"] if item["episode"] is not None else 0,
-        item["file"].lower(),
-    )
+def _run_art_ffmpeg(args: List[str], output: str, timeout: int = 60) -> bool:
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", *args, "-frames:v", "1",
+             "-vf", "scale=w='min(480,iw)':h=-2,format=yuvj420p", "-q:v", "4", output],
+            capture_output=True, timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and os.path.isfile(output) and os.path.getsize(output) > 0
+
+
+def _art_source_path(name: str) -> str:
+    return os.path.join(_LIBRARY_ART_DIR, name + ".src")
+
+
+def _write_art_source(name: str, source: str) -> None:
+    try:
+        with open(_art_source_path(name), "w", encoding="utf-8") as handle:
+            handle.write(source)
+    except OSError:
+        pass
+
+
+def _read_art_source(name: str) -> str:
+    try:
+        with open(_art_source_path(name), "r", encoding="utf-8") as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
+
+
+def _library_art(rel: str, path: str, size: int, mtime: int, series: str = "") -> Optional[str]:
+    """Cover art for one card, cached on disk.
+
+    Order: a picture stream embedded in the file, then the series cover from public
+    metadata (anime_meta), then a frame from a couple of minutes in. Returns None when
+    none of them produce an image, so the card keeps its placeholder tile. The source
+    that won is written next to the cached file and served as X-Poster-Source.
+    """
+    name = _library_art_name(rel, size, mtime)
+    cached = os.path.join(_LIBRARY_ART_DIR, name)
+    if os.path.isfile(cached) and os.path.getsize(cached) > 0:
+        return cached
+    with _LIBRARY_ART_LOCK:
+        if name in _LIBRARY_ART_BUSY:
+            return None
+        _LIBRARY_ART_BUSY.add(name)
+    try:
+        os.makedirs(_LIBRARY_ART_DIR, exist_ok=True)
+        temp = os.path.join(_LIBRARY_ART_DIR, f".{name}.{os.getpid()}.tmp.jpg")
+        made = False
+        source = ""
+        cover = _cover_art_stream(path)
+        if cover is not None:
+            made = _run_art_ffmpeg(["-i", path, "-map", f"0:{cover}"], temp)
+            source = "embedded"
+        if not made and series:
+            try:
+                poster = anime_meta.series_poster(series)
+            except Exception as exc:
+                logger.info("Series poster lookup failed for %r: %s", series, exc)
+                poster = None
+            if poster:
+                try:
+                    shutil.copyfile(poster, temp)
+                    made = os.path.getsize(temp) > 0
+                    source = "metadata"
+                except OSError:
+                    made = False
+        if not made:
+            try:
+                duration = float(_probe_media(path).get("duration") or 0.0)
+            except Exception:
+                duration = 0.0
+            seek = 120.0 if duration >= 180 else max(0.0, duration * 0.25)
+            made = _run_art_ffmpeg(["-ss", f"{seek:.1f}", "-i", path, "-map", "0:v:0"], temp)
+            source = "frame"
+        if made:
+            os.replace(temp, cached)
+            _write_art_source(name, source)
+            return cached
+        try:
+            os.remove(temp)
+        except OSError:
+            pass
+        return None
+    finally:
+        with _LIBRARY_ART_LOCK:
+            _LIBRARY_ART_BUSY.discard(name)
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -922,85 +846,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(403)
             self.end_headers()
 
-    def _scan_library(self, dl_dir: str, force: bool = False) -> List[Dict[str, Any]]:
-        """List downloaded episodes. Cached until a file appears, changes or disappears."""
-        if not os.path.isdir(dl_dir):
-            return []
-        signature = _library_signature(dl_dir)
-        with _LIBRARY_LOCK:
-            if not force and signature == _LIBRARY_CACHE["signature"]:
-                return _LIBRARY_CACHE["items"]
-
-        state = _load_state()
-        saved_durations = state["durations"]
-        positions = state["positions"]
-        durations: Dict[str, float] = {}
-        missing: List[Tuple[str, int, int]] = []
-        for rel, size, mtime in signature:
-            saved_duration = saved_durations.get(rel)
-            if isinstance(saved_duration, dict) and saved_duration.get("size") == size and saved_duration.get("mtime") == mtime:
-                try:
-                    durations[rel] = float(saved_duration.get("duration") or 0)
-                    continue
-                except (TypeError, ValueError):
-                    pass
-            with _LIBRARY_LOCK:
-                cached = _LIBRARY_CACHE["durations"].get((os.path.join(dl_dir, rel), size, mtime))
-            if cached is not None:
-                durations[rel] = cached
-            else:
-                missing.append((rel, size, mtime))
-
-        items: List[Dict[str, Any]] = []
-        for rel, size, mtime in signature:
-            parts = rel.split(os.sep)
-            series = parts[0] if len(parts) > 1 else "Downloads"
-            season = None
-            episode = None
-            match = re.search(r"S(\d+)E(\d+)", rel, re.IGNORECASE)
-            if match:
-                season, episode = int(match.group(1)), int(match.group(2))
-            else:
-                season_match = re.search(r"season\s*(\d+)", rel, re.IGNORECASE)
-                if season_match:
-                    season = int(season_match.group(1))
-            rel_url = rel.replace(os.sep, "/")
-            stem = os.path.splitext(os.path.basename(rel))[0]
-            code_match = re.search(r"S\d+E\d+", stem, re.IGNORECASE)
-            episode_title = stem
-            if code_match:
-                tail = stem[code_match.end():].lstrip(" -–—:|")
-                tail = re.sub(r"\s*\[[^\]]*\]\s*$", "", tail).strip()
-                # Empty when the filename is only the code: the row already shows the code.
-                episode_title = tail
-            saved = positions.get(rel_url) or {}
-            try:
-                saved_position = float(saved.get("position") or 0)
-            except (TypeError, ValueError):
-                saved_position = 0.0
-            items.append({
-                "series": series,
-                "season": season,
-                "episode": episode,
-                "episode_title": episode_title,
-                "file": os.path.basename(rel),
-                "rel": rel_url,
-                "size_mb": round(size / (1024 * 1024), 1),
-                "duration": round(durations.get(rel, 0.0), 1),
-                "position": round(saved_position, 1),
-                "stream_url": "/api/stream/" + quote(rel_url),
-            })
-        items.sort(key=_library_sort_key)
-        with _LIBRARY_LOCK:
-            _LIBRARY_CACHE["signature"] = signature
-            _LIBRARY_CACHE["items"] = items
-            _LIBRARY_CACHE["probing"] = bool(missing)
-        if missing:
-            _start_background_probe(dl_dir, signature, missing)
-        return items
-
-    def _serve_video_file(self, rel_path: str) -> None:
-        """Stream one downloaded file with HTTP range support for seeking."""
+    def _serve_library_art(self, rel_path: str) -> None:
+        """Poster for one library card: embedded cover art, else a frame from the file."""
         dl_dir = STATE["config"].get("download_dir") or DEFAULT_DOWNLOAD_DIR
         root = os.path.realpath(dl_dir)
         target = os.path.realpath(os.path.join(root, rel_path))
@@ -1011,68 +858,40 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if (
             not inside
             or not os.path.isfile(target)
-            or not target.lower().endswith(_VIDEO_EXTENSIONS)
+            or os.path.splitext(target)[1].lower() not in VIDEO_EXTENSIONS
         ):
-            self.send_error(404, "File not found")
+            self.send_error(404, "Artwork not found")
             return
-
-        file_size = os.path.getsize(target)
-        content_type = "video/mp4" if target.lower().endswith(".mp4") else "video/x-matroska"
-        start, end, partial = 0, file_size - 1, False
-
-        range_header = self.headers.get("Range")
-        if range_header:
-            match = re.match(r"bytes=(\d*)-(\d*)$", range_header.strip())
-            if match and (match.group(1) or match.group(2)):
-                if match.group(1):
-                    start = int(match.group(1))
-                    end = int(match.group(2)) if match.group(2) else file_size - 1
-                else:
-                    start = max(0, file_size - int(match.group(2)))
-                if start >= file_size:
-                    self.send_response(416)
-                    self.send_header("Content-Range", f"bytes */{file_size}")
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-                end = min(end, file_size - 1)
-                if end < start:
-                    end = file_size - 1
-                partial = True
-
-        length = end - start + 1
-        self.send_response(206 if partial else 200)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(length))
-        if partial:
-            self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
-        self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
-        if self.command == "HEAD":
+        rel = rel_path.replace(os.sep, "/")
+        parts = [part for part in rel.split("/") if part]
+        series = parts[0] if len(parts) > 1 else ""
+        try:
+            stat = os.stat(target)
+            art = _library_art(rel, target, stat.st_size, int(stat.st_mtime), series)
+        except Exception as exc:
+            logger.warning("Library artwork failed for %s: %s", rel_path, exc)
+            art = None
+        if not art:
+            self.send_error(404, "Artwork not found")
             return
         try:
-            with open(target, "rb") as handle:
-                handle.seek(start)
-                remaining = length
-                while remaining > 0:
-                    chunk = handle.read(min(1024 * 1024, remaining))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    remaining -= len(chunk)
-        except (BrokenPipeError, ConnectionResetError):
+            with open(art, "rb") as handle:
+                payload = handle.read()
+        except OSError:
+            self.send_error(404, "Artwork not found")
             return
-
-    def do_HEAD(self):
-        """HEAD on the stream endpoint so players and proxies can probe a file first."""
-        path = urlparse(self.path).path
-        if path.startswith("/api/stream/"):
-            self._serve_video_file(unquote(path[len("/api/stream/"):]))
-            return
-        self.send_response(405)
-        self.send_header("Content-Length", "0")
+        source = _read_art_source(os.path.basename(art))
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        if source:
+            self.send_header("X-Poster-Source", source)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "private, max-age=86400")
         self.end_headers()
+        try:
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_GET(self):
         parsed_url = urlparse(self.path)
@@ -1260,6 +1079,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
             })
             return
 
+        elif path == "/api/library/art":
+            rel_path = (parse_qs(parsed_url.query).get("rel") or [""])[0]
+            self._serve_library_art(rel_path)
+            return
+
+        elif path == "/api/library":
+            with LOCK:
+                library_root = STATE["config"].get("download_dir") or DEFAULT_DOWNLOAD_DIR
+            try:
+                result = list_library(library_root)
+                for entry in result.get("items") or []:
+                    entry["poster_url"] = "/api/library/art?rel=" + quote(str(entry.get("id") or ""), safe="")
+                self._json({"success": True, **result})
+            except Exception as e:
+                logger.error("Library scan failed: %s", e, exc_info=True)
+                self._json({"success": False, "error": str(e), "items": [], "count": 0}, 500)
+            return
+
         elif path == "/api/partials/status":
             with LOCK:
                 dl_dir = STATE["config"].get("download_dir") or DEFAULT_DOWNLOAD_DIR
@@ -1422,31 +1259,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
             )
             return
 
-        elif path == "/api/library":
-            # Downloaded files for the library tab. Cached: a rescan only happens
-            # when a file appears, changes or disappears; ?refresh=1 forces one.
-            try:
-                dl_dir = STATE["config"].get("download_dir") or DEFAULT_DOWNLOAD_DIR
-                force = parse_qs(parsed_url.query).get("refresh", ["0"])[0] in ("1", "true")
-                items = self._scan_library(dl_dir, force=force)
-                # Positions change without touching the files, so overlay them on every
-                # response instead of baking them into the cached scan.
-                positions = _load_state()["positions"]
-                items = [dict(item, position=_saved_position(positions, item["rel"])) for item in items]
-                with _LIBRARY_LOCK:
-                    probing = bool(_LIBRARY_CACHE.get("probing"))
-                self._json({"success": True, "library": items, "download_dir": dl_dir, "probing": probing})
-            except Exception as exc:
-                logger.error("Library scan failed: %s", exc)
-                self._json({"success": False, "error": str(exc)}, 500)
-            return
-
-        elif path.startswith("/api/stream/"):
-            self._serve_video_file(unquote(path[len("/api/stream/"):]))
-            return
-
         elif path.startswith("/api/"):
             self._json({"success": False, "error": f"Endpoint not found: {path}"}, 404)
+            return
+
+        if path.startswith("/media/"):
+            parts = path.split("/")
+            if len(parts) != 4:
+                self.send_error(404, "Media asset not found")
+                return
+            asset = PLAYBACK_MANAGER.get_asset(parts[2], parts[3])
+            if not asset:
+                self.send_error(404, "Media asset not found")
+                return
+            asset_path, content_type = asset
+            try:
+                size = os.path.getsize(asset_path)
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(size))
+                self.send_header("Cache-Control", "private, max-age=60" if parts[3].endswith(".ts") else "no-cache")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                with open(asset_path, "rb") as f:
+                    shutil.copyfileobj(f, self.wfile)
+            except OSError:
+                self.send_error(404, "Media asset not found")
             return
 
         # serve static files from web/ directory
@@ -1510,27 +1348,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     data = {}
             if not isinstance(data, dict):
                 data = {}
-
-        if path == "/api/library/position":
-            rel = str(data.get("rel") or "").strip()
-            if not rel:
-                self._json({"success": False, "error": "rel is required"}, 400)
-                return
-            try:
-                position = float(data.get("position") or 0)
-            except (TypeError, ValueError):
-                position = 0.0
-            try:
-                duration = float(data.get("duration") or 0)
-            except (TypeError, ValueError):
-                duration = 0.0
-            try:
-                saved = _record_position(rel, position, duration)
-                self._json({"success": True, "position": saved})
-            except Exception as exc:
-                logger.error("Saving library position failed: %s", exc)
-                self._json({"success": False, "error": str(exc)}, 500)
-            return
 
         if path == "/api/login":
             tok = data.get("etp_rt", "").strip()
@@ -1697,6 +1514,48 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json({"success": True, "download_dir": chosen})
             else:
                 self._json({"success": False, "error": "No directory selected", "cancelled": True})
+            return
+
+        elif path == "/api/library/play":
+            item_id = str(data.get("id") or "").strip()
+            if not item_id:
+                self._json({"success": False, "error": "Library item id is required"}, 400)
+                return
+            with LOCK:
+                library_root = STATE["config"].get("download_dir") or DEFAULT_DOWNLOAD_DIR
+            try:
+                playback = PLAYBACK_MANAGER.prepare(library_root, item_id)
+                self._json({"success": True, **playback})
+            except FileNotFoundError as e:
+                self._json({"success": False, "error": str(e)}, 404)
+            except (ValueError, RuntimeError) as e:
+                self._json({"success": False, "error": str(e)}, 400)
+            except Exception as e:
+                logger.error("Could not prepare browser playback for %s: %s", item_id, e, exc_info=True)
+                self._json({"success": False, "error": "Could not prepare playback. Check FFmpeg and the media file."}, 500)
+            return
+
+        elif path == "/api/library/progress":
+            item_id = str(data.get("id") or "").strip()
+            if not item_id:
+                self._json({"success": False, "error": "Library item id is required"}, 400)
+                return
+            with LOCK:
+                library_root = STATE["config"].get("download_dir") or DEFAULT_DOWNLOAD_DIR
+            try:
+                record = record_playback_progress(
+                    library_root,
+                    item_id,
+                    data.get("position", 0),
+                    data.get("duration", 0),
+                    bool(data.get("completed", False)),
+                )
+                self._json({"success": True, "progress": record})
+            except (FileNotFoundError, ValueError) as e:
+                self._json({"success": False, "error": str(e)}, 400)
+            except Exception as e:
+                logger.error("Could not save playback progress for %s: %s", item_id, e, exc_info=True)
+                self._json({"success": False, "error": "Could not save playback progress"}, 500)
             return
 
         elif path == "/api/search":

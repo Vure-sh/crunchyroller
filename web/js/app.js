@@ -7,6 +7,17 @@ let ddAudio = null;
 let ddSubs = null;
 let ddBitrate = null;
 let ddAudioFormat = null;
+let libraryItems = [];
+let libraryVisibleItems = [];
+let libraryLoaded = false;
+let libraryLoading = false;
+let libraryHls = null;
+let libraryCurrentItem = null;
+let libraryPlaybackReady = false;
+let libraryPlayGeneration = 0;
+let libraryLastProgressSave = 0;
+let libraryProgressTimer = null;
+let libraryProgressSaving = false;
 let watcherState = {
   enabled: true,
   is_checking: false,
@@ -15,7 +26,6 @@ let watcherState = {
   series: [],
 };
 let monitoredSeriesMap = new Map();
-let libraryLoaded = false;
 
 let VIDEO_OPTIONS = [
   { val: 'none', label: 'none (audio & subs only)' },
@@ -357,9 +367,472 @@ async function api(endpoint, payload = null) {
   }
 }
 
+function libraryElement(id) {
+  return document.getElementById(id);
+}
+
+function formatLibraryDuration(seconds) {
+  const value = Math.max(0, Math.floor(Number(seconds) || 0));
+  if (!value) return 'duration unknown';
+  const hours = Math.floor(value / 3600);
+  const minutes = Math.floor((value % 3600) / 60);
+  return hours ? `${hours}h ${minutes}m` : `${minutes}m`;
+}
+
+function librarySeasonLabel(season) {
+  const value = Number(season);
+  if (!Number.isFinite(value) || value <= 0) return 'Specials';
+  return `Season ${value}`;
+}
+
+function buildLibraryCard(item) {
+  const card = document.createElement('article');
+  card.className = `library-item-card${item.watched ? ' is-watched' : ''}`;
+
+  const art = document.createElement('div');
+  art.className = 'library-card-art';
+  if (item.poster_url) {
+    const image = document.createElement('img');
+    image.className = 'library-art-image';
+    image.loading = 'lazy';
+    image.decoding = 'async';
+    image.alt = '';
+    image.addEventListener('load', () => art.classList.add('has-poster'));
+    image.addEventListener('error', () => {
+      image.remove();
+      art.classList.remove('has-poster');
+    });
+    image.src = item.poster_url;
+    art.appendChild(image);
+  }
+  const mark = document.createElement('span');
+  mark.className = 'library-art-mark';
+  mark.textContent = (item.series || item.title || 'A').trim().slice(0, 1).toUpperCase();
+  art.appendChild(mark);
+  const play = document.createElement('span');
+  play.className = 'library-art-play';
+  play.textContent = '\u25b6';
+  art.appendChild(play);
+  const badge = document.createElement('span');
+  badge.className = `library-state-badge${item.watched ? ' watched' : ''}`;
+  badge.textContent = item.watched ? 'watched' : (item.resume_position > 0 ? 'continue' : 'ready');
+  art.appendChild(badge);
+  card.appendChild(art);
+
+  const body = document.createElement('div');
+  body.className = 'library-card-body';
+  const series = document.createElement('div');
+  series.className = 'library-card-series';
+  series.textContent = item.series || 'Library';
+  body.appendChild(series);
+  const title = document.createElement('h3');
+  title.className = 'library-card-title';
+  title.textContent = item.title || item.filename || 'Episode';
+  body.appendChild(title);
+  const details = document.createElement('div');
+  details.className = 'library-card-details';
+  const episodeLabel = item.season_number || item.episode_number
+    ? `S${String(item.season_number || 1).padStart(2, '0')} \u00b7 E${String(item.episode_number || 0).padStart(2, '0')}`
+    : (item.folder || 'local file');
+  details.textContent = `${episodeLabel} \u00b7 ${formatLibraryDuration(item.duration)}`;
+  body.appendChild(details);
+
+  if (item.resume_position > 0 && item.duration > 0 && !item.watched) {
+    const progress = document.createElement('div');
+    progress.className = 'library-progress-track';
+    const fill = document.createElement('span');
+    fill.style.width = `${Math.min(100, (item.resume_position / item.duration) * 100)}%`;
+    progress.appendChild(fill);
+    body.appendChild(progress);
+  }
+
+  const action = document.createElement('button');
+  action.type = 'button';
+  action.className = 'btn-s library-play-button';
+  action.textContent = item.resume_position > 0 && !item.watched ? 'resume episode' : 'play episode';
+  action.addEventListener('click', () => playLibraryItem(item.id));
+  body.appendChild(action);
+  card.appendChild(body);
+  return card;
+}
+
+function renderLibraryItems(items = libraryVisibleItems) {
+  const list = libraryElement('library-list');
+  const count = libraryElement('library-count');
+  if (!list || !count) return;
+  list.replaceChildren();
+  count.textContent = `${items.length} ${items.length === 1 ? 'episode' : 'episodes'}`;
+
+  const series = new Map();
+  for (const item of items) {
+    const name = (item.series || 'Library').trim() || 'Library';
+    if (!series.has(name)) series.set(name, new Map());
+    const seasons = series.get(name);
+    const key = Number(item.season_number) || 0;
+    if (!seasons.has(key)) seasons.set(key, []);
+    seasons.get(key).push(item);
+  }
+
+  for (const [name, seasons] of series) {
+    const block = document.createElement('section');
+    block.className = 'library-series-block';
+
+    const head = document.createElement('div');
+    head.className = 'library-series-head';
+    const title = document.createElement('h2');
+    title.className = 'library-series-title';
+    title.textContent = name;
+    title.title = name;
+    head.appendChild(title);
+    let total = 0;
+    seasons.forEach((episodes) => { total += episodes.length; });
+    const meta = document.createElement('span');
+    meta.className = 'library-series-meta';
+    meta.textContent = `${total} ${total === 1 ? 'episode' : 'episodes'}`;
+    head.appendChild(meta);
+    block.appendChild(head);
+
+    const seasonKeys = [...seasons.keys()].sort((a, b) => a - b);
+    const showDivider = seasonKeys.length > 1;
+    for (const key of seasonKeys) {
+      if (showDivider) {
+        const divider = document.createElement('div');
+        divider.className = 'library-season-divider';
+        const label = document.createElement('span');
+        label.className = 'library-season-label';
+        label.textContent = librarySeasonLabel(key);
+        divider.appendChild(label);
+        block.appendChild(divider);
+      }
+      const grid = document.createElement('div');
+      grid.className = 'library-season-grid';
+      for (const item of seasons.get(key)) grid.appendChild(buildLibraryCard(item));
+      block.appendChild(grid);
+    }
+    list.appendChild(block);
+  }
+
+  const empty = libraryElement('library-empty');
+  if (empty) empty.style.display = libraryItems.length === 0 ? 'flex' : 'none';
+  if (items.length === 0 && libraryItems.length > 0) {
+    const noMatches = document.createElement('div');
+    noMatches.className = 'library-message';
+    noMatches.textContent = 'No episodes match this search.';
+    list.appendChild(noMatches);
+  }
+}
+
+async function loadLibrary(force = false) {
+  if (libraryLoading) return;
+  libraryLoading = true;
+  const loading = libraryElement('library-loading');
+  const error = libraryElement('library-error');
+  const refresh = libraryElement('library-refresh-btn');
+  if (loading) loading.style.display = 'block';
+  if (error) error.style.display = 'none';
+  if (refresh) refresh.disabled = true;
+  try {
+    const response = await api('/api/library');
+    if (!response.success) throw new Error(response.error || 'Could not read the local library.');
+    libraryItems = Array.isArray(response.items) ? response.items : [];
+    libraryLoaded = true;
+    const note = libraryElement('library-scan-note');
+    if (note) {
+      const parts = [];
+      if (response.truncated) parts.push('Showing the first 5,000 files');
+      if (response.unreadable_count) parts.push(`${response.unreadable_count} file${response.unreadable_count === 1 ? '' : 's'} could not be indexed`);
+      note.textContent = parts.join(' · ');
+    }
+    filterLibrary(libraryElement('library-search')?.value || '');
+    if (response.error && libraryItems.length === 0 && error) {
+      error.textContent = response.error;
+      error.style.display = 'block';
+    }
+  } catch (err) {
+    if (error) {
+      error.textContent = err.message || 'Could not load your library.';
+      error.style.display = 'block';
+    }
+  } finally {
+    libraryLoading = false;
+    if (loading) loading.style.display = 'none';
+    if (refresh) refresh.disabled = false;
+  }
+}
+
+function filterLibrary(query = '') {
+  const needle = String(query || '').trim().toLocaleLowerCase();
+  libraryVisibleItems = needle
+    ? libraryItems.filter(item => [item.series, item.title, item.filename, item.folder]
+      .some(value => String(value || '').toLocaleLowerCase().includes(needle)))
+    : [...libraryItems];
+  renderLibraryItems(libraryVisibleItems);
+}
+
+function setLibraryPlayerStatus(message) {
+  const status = libraryElement('library-player-status');
+  if (status) status.textContent = message;
+}
+
+function setLibraryOverlay(visible, message = 'Preparing your stream…') {
+  const overlay = libraryElement('library-player-overlay');
+  if (!overlay) return;
+  overlay.style.display = visible ? 'flex' : 'none';
+  const label = overlay.querySelector('span');
+  if (label) label.textContent = message;
+}
+
+function clearLibraryVideo() {
+  if (libraryHls) {
+    libraryHls.destroy();
+    libraryHls = null;
+  }
+  const video = libraryElement('library-video');
+  if (video) {
+    video.pause();
+    video.removeAttribute('src');
+    video.querySelectorAll('track').forEach(track => track.remove());
+    video.load();
+    video.onpause = null;
+    video.ontimeupdate = null;
+    video.onended = null;
+    video.onloadedmetadata = null;
+  }
+  const audio = libraryElement('library-audio-select');
+  if (audio) {
+    audio.replaceChildren();
+    audio.disabled = true;
+  }
+  const subtitles = libraryElement('library-subtitle-select');
+  if (subtitles) {
+    subtitles.replaceChildren();
+    const off = document.createElement('option');
+    off.value = '-1';
+    off.textContent = 'off';
+    subtitles.appendChild(off);
+    subtitles.disabled = true;
+  }
+}
+
+async function saveLibraryProgress(completed = false) {
+  const video = libraryElement('library-video');
+  const item = libraryCurrentItem;
+  if (!item || !video || !libraryPlaybackReady) return;
+  const duration = Number(video.duration) || Number(item.duration) || 0;
+  const position = completed ? duration : (Number(video.currentTime) || 0);
+  if (!duration && !position) return;
+  if (libraryProgressSaving) return;
+  libraryProgressSaving = true;
+  libraryLastProgressSave = Date.now();
+  try {
+    const response = await api('/api/library/progress', {
+      id: item.id,
+      position,
+      duration,
+      completed,
+    });
+    if (response.success) {
+      item.resume_position = response.progress?.position || 0;
+      item.watched = Boolean(response.progress?.watched);
+      renderLibraryItems(libraryVisibleItems);
+    }
+  } finally {
+    libraryProgressSaving = false;
+  }
+}
+
+function queueLibraryProgress(immediate = false) {
+  if (!libraryCurrentItem) return;
+  clearTimeout(libraryProgressTimer);
+  libraryProgressTimer = setTimeout(() => { saveLibraryProgress(); }, immediate ? 80 : 500);
+}
+
+async function flushLibraryProgress(completed = false) {
+  clearTimeout(libraryProgressTimer);
+  libraryProgressTimer = null;
+  while (libraryProgressSaving) {
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  await saveLibraryProgress(completed);
+}
+
+function populateLibraryAudioTracks(serverTracks = []) {
+  const select = libraryElement('library-audio-select');
+  const video = libraryElement('library-video');
+  if (!select) return;
+  select.replaceChildren();
+  const tracks = libraryHls?.audioTracks?.length
+    ? libraryHls.audioTracks.map((track, index) => ({
+      index,
+      label: track.name || track.lang || serverTracks[index]?.label || `Audio ${index + 1}`,
+    }))
+    : serverTracks.map((track, index) => ({ index, label: track.label || track.language || `Audio ${index + 1}` }));
+  if (!tracks.length) {
+    const option = document.createElement('option');
+    option.textContent = 'no audio tracks';
+    select.appendChild(option);
+    select.disabled = true;
+    return;
+  }
+  tracks.forEach(track => {
+    const option = document.createElement('option');
+    option.value = String(track.index);
+    option.textContent = track.label;
+    select.appendChild(option);
+  });
+  select.disabled = tracks.length < 2;
+  select.onchange = () => {
+    const index = Number(select.value);
+    if (libraryHls?.audioTracks?.length) {
+      libraryHls.audioTrack = index;
+    } else if (video?.audioTracks) {
+      for (let i = 0; i < video.audioTracks.length; i += 1) {
+        video.audioTracks[i].enabled = i === index;
+      }
+    }
+  };
+  if (libraryHls?.audioTracks?.length) select.value = String(Math.max(0, libraryHls.audioTrack));
+}
+
+function populateLibrarySubtitles(tracks = []) {
+  const select = libraryElement('library-subtitle-select');
+  const video = libraryElement('library-video');
+  if (!select || !video) return;
+  select.replaceChildren();
+  const off = document.createElement('option');
+  off.value = '-1';
+  off.textContent = 'off';
+  select.appendChild(off);
+  tracks.forEach((track, index) => {
+    const element = document.createElement('track');
+    element.kind = 'subtitles';
+    element.label = track.label || `Subtitle ${index + 1}`;
+    element.srclang = track.language || 'und';
+    element.src = track.url;
+    video.appendChild(element);
+
+    const option = document.createElement('option');
+    option.value = String(index);
+    option.textContent = element.label;
+    select.appendChild(option);
+  });
+  select.disabled = tracks.length === 0;
+  select.onchange = () => {
+    const selected = Number(select.value);
+    for (let i = 0; i < video.textTracks.length; i += 1) {
+      video.textTracks[i].mode = i === selected ? 'showing' : 'disabled';
+    }
+  };
+}
+
+async function playLibraryItem(itemId) {
+  const item = libraryItems.find(entry => entry.id === itemId);
+  if (!item) return;
+  if (libraryCurrentItem) await flushLibraryProgress();
+  const generation = ++libraryPlayGeneration;
+  libraryCurrentItem = null;
+  clearLibraryVideo();
+  libraryCurrentItem = item;
+  libraryPlaybackReady = false;
+  libraryLastProgressSave = 0;
+
+  const panel = libraryElement('library-player-panel');
+  if (panel) {
+    panel.style.display = 'block';
+    panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+  const series = libraryElement('library-player-series');
+  const title = libraryElement('library-player-title');
+  if (series) series.textContent = item.series || 'Local library';
+  if (title) title.textContent = item.title || item.filename || 'Episode';
+  setLibraryPlayerStatus('Preparing a browser friendly stream…');
+  setLibraryOverlay(true);
+
+  const response = await api('/api/library/play', { id: item.id });
+  if (generation !== libraryPlayGeneration) return;
+  if (!response.success) {
+    setLibraryOverlay(false);
+    setLibraryPlayerStatus(response.error || 'Could not prepare playback.');
+    toast(response.error || 'Could not prepare playback.', 'err');
+    return;
+  }
+
+  const video = libraryElement('library-video');
+  if (!video) return;
+  populateLibrarySubtitles(response.subtitle_tracks || []);
+  const startAt = Number(item.resume_position) || 0;
+  video.onloadedmetadata = () => {
+    if (generation !== libraryPlayGeneration) return;
+    libraryPlaybackReady = true;
+    const duration = Number(video.duration) || Number(response.duration) || 0;
+    if (startAt > 5 && (!duration || startAt < duration - 10)) video.currentTime = startAt;
+    setLibraryOverlay(false);
+    setLibraryPlayerStatus(startAt > 5 ? `Ready · resuming at ${formatLibraryDuration(startAt)}` : 'Ready to watch');
+    video.play().catch(() => setLibraryPlayerStatus('Stream ready · press play to begin'));
+  };
+  video.onpause = () => {
+    if (libraryCurrentItem && !video.ended && video.currentTime > 0) queueLibraryProgress(true);
+  };
+  video.ontimeupdate = () => {
+    if (libraryCurrentItem && Date.now() - libraryLastProgressSave > 15000) queueLibraryProgress();
+  };
+  video.onended = async () => {
+    await flushLibraryProgress(true);
+    if (generation === libraryPlayGeneration) playAdjacentLibraryItem(1);
+  };
+
+  if (window.Hls && window.Hls.isSupported()) {
+    libraryHls = new window.Hls({ enableWorker: true });
+    libraryHls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+      if (generation !== libraryPlayGeneration) return;
+      populateLibraryAudioTracks(response.audio_tracks || []);
+    });
+    libraryHls.on(window.Hls.Events.ERROR, (_event, details) => {
+      if (details?.fatal && generation === libraryPlayGeneration) {
+        setLibraryOverlay(false);
+        setLibraryPlayerStatus('Playback stream error');
+        toast('The browser could not play this stream. Try another browser.', 'err');
+      }
+    });
+    libraryHls.loadSource(response.playlist_url);
+    libraryHls.attachMedia(video);
+  } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+    populateLibraryAudioTracks(response.audio_tracks || []);
+    video.src = response.playlist_url;
+  } else {
+    setLibraryOverlay(false);
+    setLibraryPlayerStatus('This browser does not support HLS playback.');
+  }
+}
+
+async function playAdjacentLibraryItem(delta) {
+  if (!libraryVisibleItems.length) return;
+  const current = libraryCurrentItem;
+  const seriesItems = current
+    ? libraryVisibleItems.filter(item => item.series === current.series)
+    : libraryVisibleItems;
+  const currentIndex = seriesItems.findIndex(item => item.id === current?.id);
+  const nextIndex = currentIndex < 0 ? 0 : currentIndex + delta;
+  if (nextIndex < 0 || nextIndex >= seriesItems.length) {
+    toast(delta > 0 ? 'No more episodes in this series.' : 'This is the first episode in this series.');
+    return;
+  }
+  await playLibraryItem(seriesItems[nextIndex].id);
+}
+
+async function closeLibraryPlayer() {
+  await flushLibraryProgress();
+  libraryPlayGeneration += 1;
+  libraryCurrentItem = null;
+  libraryPlaybackReady = false;
+  clearTimeout(libraryProgressTimer);
+  clearLibraryVideo();
+  const panel = libraryElement('library-player-panel');
+  if (panel) panel.style.display = 'none';
+}
+
 // init app state on page load
 window.addEventListener('DOMContentLoaded', async () => {
-  initLibraryPlayer();
   ddVideo = new CheckboxDropdown('dd-video', 'vq', VIDEO_OPTIONS, '1080p', () => saveCfg(), false);
   ddAudioQual = new CheckboxDropdown('dd-audio-qual', 'aq', AUDIO_QUAL_OPTIONS, '192k', () => saveCfg(), false);
   ddAudio = new CheckboxDropdown('dd-audio', 'al', AUDIO_OPTIONS, 'ja-JP', () => saveCfg(), true);
@@ -786,6 +1259,9 @@ function switchTab(tabName) {
       loadUserWatchlist();
     }
   }
+  if (tabName === 'library' && !libraryLoaded) {
+    loadLibrary();
+  }
 
   document.querySelectorAll('.nav-tab').forEach(tab => {
     if (tabName === 'antiratelimit') {
@@ -805,9 +1281,6 @@ function switchTab(tabName) {
     updateAntiRateLimitPreview();
     updatePartialsCacheStatus();
     loadHistory();
-  }
-  if (tabName === 'library') {
-    loadLibrary(false);
   }
   if (tabName === 'autodl') {
     renderAutoDlTab();
@@ -5245,553 +5718,6 @@ function loadEpisodeQuality(epId) {
 // Search quality filter
 function filterCatalogByQuality(quality) {
   filterCatalog(document.getElementById('catalog-filter-input').value, quality);
-}
-
-// ---------------------------------------------------------------------------
-// library tab — downloaded files
-// ---------------------------------------------------------------------------
-let libCurrentItem = null;
-let libLastSaved = 0;
-let libPendingResume = 0;
-let libWatchdog = null;
-const libPositionCache = {};
-let libResumeTimer = null;
-const LIB_RESUME_MIN = 5;
-const LIB_RESUME_END = 8;
-
-function libResumePoint(item) {
-  // A background refresh can replace the row's item with an older server position,
-  // so trust whichever of the row and the local cache knows the later time.
-  const cached = Number(libPositionCache[item && item.rel]) || 0;
-  const position = Math.max(Number(item && item.position) || 0, cached);
-  const duration = Number(item && item.duration) || 0;
-  if (position > LIB_RESUME_MIN && (!duration || position < duration - LIB_RESUME_END)) return position;
-  return 0;
-}
-
-function libClearWatchdog() {
-  if (libWatchdog) {
-    clearTimeout(libWatchdog);
-    libWatchdog = null;
-  }
-}
-
-function libArmWatchdog() {
-  libClearWatchdog();
-  // An incomplete download or a dropped connection does not always fire 'error':
-  // the element just waits, so give it a few seconds and then say something.
-  const video = document.getElementById('lib-player-video');
-  const mark = video ? video.currentTime : 0;
-  libWatchdog = setTimeout(() => {
-    const video = document.getElementById('lib-player-video');
-    if (!video || !libCurrentItem) return;
-    // Playing and still moving? Then nothing is wrong.
-    if (video.readyState >= 2 && (video.paused || Math.abs(video.currentTime - mark) >= 0.3)) return;
-    showPlayerError("this file isn't playing - it may still be downloading, or the connection dropped");
-    const playBtn = document.getElementById('lib-play-btn');
-    if (playBtn) playBtn.classList.remove('is-playing');
-  }, 8000);
-}
-
-function libStopResumeTimer() {
-  if (libResumeTimer) {
-    clearInterval(libResumeTimer);
-    libResumeTimer = null;
-  }
-}
-
-function libApplyPendingResume() {
-  const video = document.getElementById('lib-player-video');
-  if (!video || !libPendingResume) {
-    libStopResumeTimer();
-    return;
-  }
-  const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
-  if (duration && libPendingResume >= duration - 1) {
-    libPendingResume = 0;
-    libStopResumeTimer();
-    return;
-  }
-  // Chrome clamps currentTime to what is seekable: an mkv reports nothing seekable
-  // until it has read far enough, so keep trying instead of snapping back to zero.
-  const seekable = video.seekable;
-  const seekableEnd = seekable && seekable.length ? seekable.end(seekable.length - 1) : 0;
-  if (!seekableEnd || libPendingResume > seekableEnd) return;
-  try {
-    video.currentTime = libPendingResume;
-  } catch (err) {
-    return;
-  }
-  if (Math.abs(video.currentTime - libPendingResume) < 1.5) {
-    libPendingResume = 0;
-    libStopResumeTimer();
-  }
-}
-
-function libRowProgress(rel, position, duration) {
-  const rows = document.querySelectorAll('.library-ep');
-  for (let i = 0; i < rows.length; i += 1) {
-    const row = rows[i];
-    if (row.dataset.rel !== rel) continue;
-    const bar = row.querySelector('.library-ep-progress');
-    if (!bar) continue;
-    const ratio = duration > 0 ? Math.min(1, position / duration) : 0;
-    bar.style.width = `${ratio * 100}%`;
-    bar.style.opacity = ratio > 0 ? '1' : '0';
-  }
-}
-
-function saveLibraryPosition(force) {
-  const video = document.getElementById('lib-player-video');
-  if (!video || !libCurrentItem || !libCurrentItem.rel) return;
-  const rel = libCurrentItem.rel;
-  // Always send the real time: the ended flag can still be set after seeking back, and the
-  // server already clears a position that is within a few seconds of the end.
-  const position = Number(video.currentTime) || 0;
-  const duration = Number.isFinite(video.duration) && video.duration > 0
-    ? video.duration
-    : (Number(libCurrentItem.duration) || 0);
-  if (!force && Math.abs(position - libLastSaved) < 2) return;
-  libLastSaved = position;
-  fetch('/api/library/position', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ rel, position, duration }),
-  }).catch(() => {});
-  const kept = position > LIB_RESUME_MIN && (!duration || position < duration - LIB_RESUME_END) ? position : 0;
-  libCurrentItem.position = kept;
-  libPositionCache[rel] = kept;
-  libRowProgress(rel, kept, duration);
-}
-
-function showPlayerError(message) {
-  const box = document.getElementById('lib-player-error');
-  const text = document.getElementById('lib-player-error-text');
-  if (text) text.textContent = message || "this file can't be played";
-  if (box) box.style.display = 'flex';
-}
-
-function hidePlayerError() {
-  const box = document.getElementById('lib-player-error');
-  if (box) box.style.display = 'none';
-}
-
-function libFormatTime(seconds) {
-  const total = Math.max(0, Math.floor(Number(seconds) || 0));
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  if (h) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-  return `${m}:${String(s).padStart(2, '0')}`;
-}
-
-function initLibraryPlayer() {
-  const modal = document.getElementById('library-player');
-  const panel = modal ? modal.querySelector('.lib-player-panel') : null;
-  const video = document.getElementById('lib-player-video');
-  const closeBtn = document.getElementById('lib-player-close');
-  const refreshBtn = document.getElementById('library-refresh-btn');
-  const playBtn = document.getElementById('lib-play-btn');
-  const scrub = document.getElementById('lib-scrub');
-  const fill = document.getElementById('lib-scrub-fill');
-  const knob = document.getElementById('lib-scrub-knob');
-  const curEl = document.getElementById('lib-time-current');
-  const totEl = document.getElementById('lib-time-total');
-  const muteBtn = document.getElementById('lib-mute-btn');
-  const volEl = document.getElementById('lib-volume');
-  const fsBtn = document.getElementById('lib-fs-btn');
-
-  if (closeBtn) closeBtn.addEventListener('click', closeLibraryPlayer);
-  if (refreshBtn) refreshBtn.addEventListener('click', () => loadLibrary(true));
-  if (modal) {
-    modal.addEventListener('click', (e) => {
-      if (e.target === modal) closeLibraryPlayer();
-    });
-  }
-  if (!video) return;
-
-  const isOpen = () => modal && modal.style.display !== 'none';
-  const togglePlay = () => {
-    if (video.paused) {
-      const played = video.play();
-      if (played && played.catch) played.catch(() => {});
-    } else {
-      video.pause();
-    }
-  };
-  const paint = () => {
-    const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
-    const ratio = duration ? Math.min(1, video.currentTime / duration) : 0;
-    if (fill) fill.style.width = `${ratio * 100}%`;
-    if (knob) knob.style.left = `${ratio * 100}%`;
-    if (curEl) curEl.textContent = libFormatTime(video.currentTime);
-    if (totEl) totEl.textContent = libFormatTime(duration);
-    if (scrub) {
-      scrub.setAttribute('aria-valuenow', String(Math.round(ratio * 100)));
-      scrub.setAttribute('aria-valuetext', libFormatTime(video.currentTime));
-    }
-  };
-  const paintPlayState = () => {
-    if (playBtn) playBtn.classList.toggle('is-playing', !video.paused && !video.ended);
-  };
-
-  video.addEventListener('timeupdate', paint);
-  video.addEventListener('loadedmetadata', paint);
-  video.addEventListener('loadedmetadata', libApplyPendingResume);
-  video.addEventListener('durationchange', paint);
-  video.addEventListener('durationchange', libApplyPendingResume);
-  video.addEventListener('canplay', libApplyPendingResume);
-  video.addEventListener('progress', libApplyPendingResume);
-  video.addEventListener('seeked', libApplyPendingResume);
-  video.addEventListener('play', paintPlayState);
-  video.addEventListener('pause', paintPlayState);
-  video.addEventListener('ended', paintPlayState);
-  video.addEventListener('volumechange', () => {
-    const level = Math.round((video.muted ? 0 : video.volume) * 100);
-    if (volEl) {
-      volEl.value = String(level);
-      volEl.style.setProperty('--vol', `${level}%`);
-    }
-    if (muteBtn) {
-      muteBtn.classList.toggle('is-muted', video.muted || video.volume === 0);
-      muteBtn.setAttribute('aria-label', video.muted ? 'unmute' : 'mute');
-    }
-  });
-
-  if (playBtn) playBtn.addEventListener('click', togglePlay);
-
-  const retryBtn = document.getElementById('lib-retry-btn');
-  if (retryBtn) {
-    retryBtn.addEventListener('click', () => {
-      if (!libCurrentItem) return;
-      hidePlayerError();
-      video.src = `${libCurrentItem.stream_url}${libCurrentItem.stream_url.indexOf('?') === -1 ? '?' : '&'}retry=${Date.now()}`;
-      const played = video.play();
-      if (played && played.catch) played.catch(() => {});
-    });
-  }
-
-  video.addEventListener('error', () => {
-    if (!libCurrentItem) return;
-    showPlayerError("this file can't be played - it may be corrupt, empty or still downloading");
-    if (playBtn) playBtn.classList.remove('is-playing');
-  });
-  video.addEventListener('loadeddata', () => {
-    libClearWatchdog();
-    if (libCurrentItem) hidePlayerError();
-  });
-  video.addEventListener('playing', () => {
-    libClearWatchdog();
-    if (libCurrentItem) hidePlayerError();
-  });
-  video.addEventListener('canplay', libClearWatchdog);
-  video.addEventListener('waiting', () => {
-    if (libCurrentItem) libArmWatchdog();
-  });
-  video.addEventListener('ended', () => {
-    if (!libCurrentItem) return;
-    const duration = Number.isFinite(video.duration) ? video.duration : 0;
-    fetch('/api/library/position', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ rel: libCurrentItem.rel, position: 0, duration }),
-    }).catch(() => {});
-    libCurrentItem.position = 0;
-    libPositionCache[libCurrentItem.rel] = 0;
-    libLastSaved = 0;
-    libRowProgress(libCurrentItem.rel, 0, duration);
-  });
-
-  setInterval(() => {
-    if (libCurrentItem && !video.paused && !video.ended) saveLibraryPosition(false);
-  }, 10000);
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden' && libCurrentItem) saveLibraryPosition(true);
-  });
-
-  // scrub bar: click to jump, drag to scrub
-  let dragging = false;
-  const seekToClientX = (clientX) => {
-    const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
-    if (!duration || !scrub) return;
-    const rect = scrub.getBoundingClientRect();
-    const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-    video.currentTime = ratio * duration;
-    paint();
-  };
-  if (scrub) {
-    scrub.addEventListener('pointerdown', (e) => {
-      dragging = true;
-      scrub.classList.add('is-dragging');
-      try { scrub.setPointerCapture(e.pointerId); } catch (err) {}
-      seekToClientX(e.clientX);
-    });
-    scrub.addEventListener('pointermove', (e) => {
-      if (dragging) seekToClientX(e.clientX);
-    });
-    const endDrag = (e) => {
-      if (!dragging) return;
-      dragging = false;
-      scrub.classList.remove('is-dragging');
-      try { scrub.releasePointerCapture(e.pointerId); } catch (err) {}
-    };
-    scrub.addEventListener('pointerup', endDrag);
-    scrub.addEventListener('pointercancel', endDrag);
-    scrub.addEventListener('keydown', (e) => {
-      const step = e.shiftKey ? 30 : 5;
-      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-        e.preventDefault();
-        e.stopPropagation();
-        const delta = e.key === 'ArrowRight' ? step : -step;
-        video.currentTime = Math.min(video.duration || 0, Math.max(0, video.currentTime + delta));
-        paint();
-      } else if (e.key === 'Home') {
-        e.preventDefault();
-        e.stopPropagation();
-        video.currentTime = 0;
-        paint();
-      } else if (e.key === 'End') {
-        e.preventDefault();
-        e.stopPropagation();
-        video.currentTime = video.duration || 0;
-        paint();
-      }
-    });
-  }
-
-  if (muteBtn) {
-    muteBtn.addEventListener('click', () => {
-      video.muted = !video.muted;
-      if (!video.muted && video.volume === 0) video.volume = 1;
-    });
-  }
-  if (volEl) {
-    volEl.addEventListener('input', () => {
-      const value = Number(volEl.value) / 100;
-      video.volume = value;
-      video.muted = value === 0;
-    });
-  }
-  if (fsBtn) {
-    fsBtn.addEventListener('click', () => {
-      if (!panel) return;
-      if (document.fullscreenElement) {
-        document.exitFullscreen();
-      } else if (panel.requestFullscreen) {
-        panel.requestFullscreen().catch(() => {});
-      }
-    });
-  }
-
-  // keyboard while the player is open: escape closes, space plays, arrows seek
-  document.addEventListener('keydown', (e) => {
-    if (!isOpen()) return;
-    if (e.key === 'Escape') {
-      closeLibraryPlayer();
-      return;
-    }
-    const tag = (e.target && e.target.tagName) || '';
-    if (tag === 'INPUT' || tag === 'BUTTON' || tag === 'VIDEO') return;
-    if (e.key === ' ' || e.key === 'k') {
-      e.preventDefault();
-      togglePlay();
-    } else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-      e.preventDefault();
-      const delta = (e.key === 'ArrowRight' ? 1 : -1) * (e.shiftKey ? 30 : 5);
-      video.currentTime = Math.min(video.duration || 0, Math.max(0, video.currentTime + delta));
-      paint();
-    }
-  });
-}
-
-function formatDuration(seconds) {
-  const total = Math.max(0, Math.round(Number(seconds) || 0));
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  if (h) return `${h}h ${String(m).padStart(2, '0')}m`;
-  if (m) return `${m}m ${String(s).padStart(2, '0')}s`;
-  return `${s}s`;
-}
-
-function episodeCode(item) {
-  if (item.episode === null || item.episode === undefined) return '';
-  const ep = String(item.episode).padStart(2, '0');
-  if (item.season === null || item.season === undefined) return `E${ep}`;
-  return `S${String(item.season).padStart(2, '0')}E${ep}`;
-}
-
-async function loadLibrary(force, attempt) {
-  const listEl = document.getElementById('library-list');
-  const summaryEl = document.getElementById('library-summary');
-  if (!listEl) return;
-  const res = await api('/api/library' + (force ? '?refresh=1' : ''));
-  if (!res || !res.success) {
-    if (summaryEl) summaryEl.textContent = (res && res.error) || 'could not read the download folder';
-    return;
-  }
-  libraryLoaded = true;
-  renderLibrary(res.library || []);
-  // durations for a big library are probed in the background; pick them up when ready
-  const tries = Number(attempt) || 0;
-  if (res.probing && tries < 10) {
-    setTimeout(() => loadLibrary(false, tries + 1), 2000);
-  }
-}
-
-function renderLibrary(items) {
-  const listEl = document.getElementById('library-list');
-  const emptyEl = document.getElementById('library-empty');
-  const summaryEl = document.getElementById('library-summary');
-  if (!listEl) return;
-  listEl.textContent = '';
-
-  if (!items.length) {
-    if (emptyEl) emptyEl.style.display = 'block';
-    if (summaryEl) summaryEl.textContent = '';
-    return;
-  }
-  if (emptyEl) emptyEl.style.display = 'none';
-
-  const groups = new Map();
-  items.forEach((item) => {
-    if (!groups.has(item.series)) groups.set(item.series, []);
-    groups.get(item.series).push(item);
-  });
-  if (summaryEl) {
-    summaryEl.textContent = `${items.length} ${items.length === 1 ? 'episode' : 'episodes'} · ${groups.size} ${groups.size === 1 ? 'series' : 'series'}`;
-  }
-
-  groups.forEach((episodes, seriesName) => {
-    const block = document.createElement('div');
-    block.className = 'library-series';
-
-    const head = document.createElement('div');
-    head.className = 'library-series-head';
-
-    const title = document.createElement('div');
-    title.className = 'library-series-title';
-    title.textContent = seriesName;
-    title.title = seriesName;
-
-    const meta = document.createElement('div');
-    meta.className = 'library-series-meta';
-    meta.textContent = `${episodes.length} ep`;
-
-    head.appendChild(title);
-    head.appendChild(meta);
-    block.appendChild(head);
-
-    episodes.forEach((item) => {
-      // A refresh can hand back an older position than the one just saved: keep the newest.
-      if (libPositionCache[item.rel] !== undefined) item.position = libPositionCache[item.rel];
-      const row = document.createElement('div');
-      row.className = 'library-ep';
-      row.tabIndex = 0;
-      row.setAttribute('role', 'button');
-      const label = `${seriesName} — ${episodeCode(item) || ''} ${item.episode_title || item.file}`.replace(/\s+/g, ' ').trim();
-      row.dataset.url = item.stream_url;
-      row.dataset.title = label;
-      row.dataset.rel = item.rel;
-
-      const code = document.createElement('div');
-      code.className = 'library-ep-code';
-      code.textContent = episodeCode(item) || '—';
-
-      const name = document.createElement('div');
-      name.className = 'library-ep-name';
-      name.textContent = item.episode_title || '';
-      name.title = item.rel || item.file;
-      row.title = item.rel || item.file;
-
-      const info = document.createElement('div');
-      info.className = 'library-ep-meta';
-      info.textContent = formatDuration(item.duration);
-
-      const play = document.createElement('div');
-      play.className = 'library-ep-play';
-      play.innerHTML = '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 21 12 6 21"></polygon></svg>';
-
-      const progress = document.createElement('div');
-      progress.className = 'library-ep-progress';
-      const savedRatio = Number(item.duration) > 0 ? Math.min(1, (Number(item.position) || 0) / Number(item.duration)) : 0;
-      progress.style.width = `${savedRatio * 100}%`;
-      progress.style.opacity = savedRatio > 0 ? '1' : '0';
-
-      row.appendChild(code);
-      row.appendChild(name);
-      row.appendChild(info);
-      row.appendChild(play);
-      row.appendChild(progress);
-      const item_ = item;
-      row.addEventListener('click', () => openLibraryPlayer(item_));
-      row.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          openLibraryPlayer(item_);
-        }
-      });
-      block.appendChild(row);
-    });
-
-    listEl.appendChild(block);
-  });
-}
-
-function openLibraryPlayer(item) {
-  const modal = document.getElementById('library-player');
-  const panel = modal ? modal.querySelector('.lib-player-panel') : null;
-  const video = document.getElementById('lib-player-video');
-  const titleEl = document.getElementById('lib-player-title');
-  if (!modal || !video || !item || !item.stream_url) return;
-  if (libCurrentItem && libCurrentItem.rel !== item.rel) saveLibraryPosition(true);
-  libCurrentItem = item;
-  libLastSaved = 0;
-  if (titleEl) {
-    titleEl.textContent = `${item.series || ''} — ${episodeCode(item) || ''} ${item.episode_title || item.file}`.replace(/\s+/g, ' ').trim();
-  }
-  hidePlayerError();
-  const resume = libResumePoint(item);
-  libPendingResume = resume;
-  libStopResumeTimer();
-  if (resume > 0) {
-    libLastSaved = resume;
-    libResumeTimer = setInterval(libApplyPendingResume, 250);
-  }
-  video.src = item.stream_url;
-  libArmWatchdog();
-  modal.style.display = 'flex';
-  if (panel && panel.focus) panel.focus({ preventScroll: true });
-  const played = video.play();
-  if (played && played.catch) played.catch(() => {});
-}
-
-function closeLibraryPlayer() {
-  saveLibraryPosition(true);
-  libClearWatchdog();
-  libStopResumeTimer();
-  libPendingResume = 0;
-  const modal = document.getElementById('library-player');
-  const video = document.getElementById('lib-player-video');
-  const fill = document.getElementById('lib-scrub-fill');
-  const knob = document.getElementById('lib-scrub-knob');
-  const curEl = document.getElementById('lib-time-current');
-  const totEl = document.getElementById('lib-time-total');
-  if (document.fullscreenElement && document.exitFullscreen) {
-    document.exitFullscreen().catch(() => {});
-  }
-  if (modal) modal.style.display = 'none';
-  if (video) {
-    video.pause();
-    video.removeAttribute('src');
-    video.load();
-  }
-  if (fill) fill.style.width = '0%';
-  if (knob) knob.style.left = '0%';
-  if (curEl) curEl.textContent = '0:00';
-  if (totEl) totEl.textContent = '0:00';
-  hidePlayerError();
-  libCurrentItem = null;
 }
 
 async function removeMonitoredSeries(sid) {
