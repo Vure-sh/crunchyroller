@@ -7,7 +7,24 @@
   <link rel="icon" type="image/png" href="/favicon.png?v=3.8.1">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/css/style.css?v=local-library-1">
+  <link rel="stylesheet" href="/css/style.css?v=ui-custom-1">
+  <script>
+    // Resolve the UI mode before first paint so the page never flashes animations.
+    // An explicit choice wins; on a first visit, follow the OS reduced-motion setting.
+    (function () {
+      var mode = 'default';
+      try {
+        var saved = localStorage.getItem('cr-ui-mode');
+        if (saved === 'perf' || saved === 'default') {
+          mode = saved;
+        } else if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          mode = 'perf';
+        }
+      } catch (e) {}
+      window.__crUiMode = mode;
+      if (mode === 'perf') document.documentElement.classList.add('ui-perf');
+    })();
+  </script>
 </head>
 <body>
 
@@ -383,7 +400,21 @@
           </div>
         </div>
 
-        <!-- Section 2: Anti-Ratelimit -->
+        <!-- Section 2: UI Customization -->
+        <div class="card" id="ui-customization-card">
+          <div class="card-label">UI customization</div>
+          <div class="field">
+            <label for="ui-mode">appearance &amp; effects</label>
+            <div id="dd-ui-mode" class="select-dropdown"></div>
+            <input type="hidden" id="ui-mode" value="default">
+            <p class="hint">
+              <strong>default:</strong> Ambient particles, smooth animations and translucent panels.<br>
+              <strong>performance:</strong> Removes animations, disables the particle canvas and flattens every surface to a unified black background. Uses less CPU/GPU and skips loading the background renderer.
+            </p>
+          </div>
+        </div>
+
+        <!-- Section 3: Anti-Ratelimit -->
         <div class="card" id="card-antiratelimit-preview" style="padding: 14px 22px;">
           <div class="antiratelimit-feature-box" id="antiratelimit-feature-box">
             <label class="check-row" for="enable-antiratelimit" style="margin: 0; cursor: pointer;">
@@ -394,7 +425,7 @@
           </div>
         </div>
 
-        <!-- Section 3: Storage & Logs -->
+        <!-- Section 4: Storage & Logs -->
         <div class="card">
           <div class="card-label">storage & logs</div>
 
@@ -1087,8 +1118,8 @@
   </div>
 
   <div id="toast"></div>
-  <script src="/js/particles.js?v=3.8.1"></script>
+  <script src="/js/particles.js?v=ui-custom-1"></script>
   <script src="/js/hls.min.js?v=1.7.4"></script>
-  <script src="/js/app.js?v=local-library-1"></script>
+  <script src="/js/app.js?v=ui-custom-1"></script>
 </body>
 </html>
