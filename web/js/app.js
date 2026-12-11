@@ -839,15 +839,20 @@ async function closeLibraryPlayer() {
 
 // UI customization: default vs performance mode (stored locally, no backend round-trip)
 const UI_MODE_KEY = 'cr-ui-mode';
+function prefersReducedMotion() {
+  return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+}
 function getUiMode() {
+  if (window.__crUiMode === 'perf' || window.__crUiMode === 'default') return window.__crUiMode;
   try {
-    return localStorage.getItem(UI_MODE_KEY) === 'perf' ? 'perf' : 'default';
-  } catch (e) {
-    return 'default';
-  }
+    const saved = localStorage.getItem(UI_MODE_KEY);
+    if (saved === 'perf' || saved === 'default') return saved;
+  } catch (e) {}
+  return prefersReducedMotion() ? 'perf' : 'default';
 }
 function applyUiMode(mode, save) {
   const perf = mode === 'perf';
+  window.__crUiMode = perf ? 'perf' : 'default';
   document.documentElement.classList.toggle('ui-perf', perf);
   if (window.CrParticles) {
     if (perf) {

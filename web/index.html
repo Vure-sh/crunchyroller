@@ -9,12 +9,21 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/css/style.css?v=ui-custom-1">
   <script>
-    // Apply the saved UI mode before first paint to avoid a flash of animations.
-    try {
-      if (localStorage.getItem('cr-ui-mode') === 'perf') {
-        document.documentElement.classList.add('ui-perf');
-      }
-    } catch (e) {}
+    // Resolve the UI mode before first paint so the page never flashes animations.
+    // An explicit choice wins; on a first visit, follow the OS reduced-motion setting.
+    (function () {
+      var mode = 'default';
+      try {
+        var saved = localStorage.getItem('cr-ui-mode');
+        if (saved === 'perf' || saved === 'default') {
+          mode = saved;
+        } else if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          mode = 'perf';
+        }
+      } catch (e) {}
+      window.__crUiMode = mode;
+      if (mode === 'perf') document.documentElement.classList.add('ui-perf');
+    })();
   </script>
 </head>
 <body>
@@ -416,7 +425,7 @@
           </div>
         </div>
 
-        <!-- Section 3: Storage & Logs -->
+        <!-- Section 4: Storage & Logs -->
         <div class="card">
           <div class="card-label">storage & logs</div>
 

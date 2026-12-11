@@ -5099,11 +5099,17 @@ html.ui-perf body {
 html.ui-perf *,
 html.ui-perf *::before,
 html.ui-perf *::after {
-  animation: none !important;
   transition: none !important;
   scroll-behavior: auto !important;
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
+}
+
+/* loading indicators are feedback, not decoration: keep them moving */
+html.ui-perf *:not(.spin):not(.spinner):not(.watcher-pulse-dot),
+html.ui-perf *::before,
+html.ui-perf *::after {
+  animation: none !important;
 }
 
 html.ui-perf #particles {
@@ -5122,10 +5128,8 @@ html.ui-perf .select-menu,
 html.ui-perf .setting-toggle-card,
 html.ui-perf .cache-cleaner-box,
 html.ui-perf .queue-item,
-html.ui-perf .history-item,
 html.ui-perf .library-card,
-html.ui-perf .browse-card,
-html.ui-perf .stat-card,
+html.ui-perf .stat-item,
 html.ui-perf .subpage-header {
   background: #000 !important;
   background-image: none !important;

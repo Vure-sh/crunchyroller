@@ -12,13 +12,16 @@
   let h = 0;
   let rafId = 0;
   let running = false;
+  let resizeBound = false;
 
   function prefersPerf() {
+    if (window.__crUiMode === 'perf') return true;
+    if (window.__crUiMode === 'default') return false;
     try {
-      return localStorage.getItem(UI_MODE_KEY) === 'perf';
-    } catch (e) {
-      return false;
-    }
+      var saved = localStorage.getItem(UI_MODE_KEY);
+      if (saved === 'perf' || saved === 'default') return saved === 'perf';
+    } catch (e) {}
+    return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
   }
 
   function ensureCanvas() {
@@ -27,7 +30,10 @@
     canvas.id = 'particles';
     canvas.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;z-index:-1;pointer-events:none';
     ctx = canvas.getContext('2d');
-    window.addEventListener('resize', resize);
+    if (!resizeBound) {
+      window.addEventListener('resize', resize);
+      resizeBound = true;
+    }
   }
 
   function resize() {
