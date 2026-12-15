@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 from .auth import DATA_DIR
@@ -31,6 +32,9 @@ HLS_MIME_TYPES = {
     ".ts": "video/mp2t",
     ".vtt": "text/vtt; charset=utf-8",
 }
+# A cached episode that was served within this window is never reclaimed, so a
+# cleanup pass can't pull the files out from under a player that is using them.
+_RECENTLY_SERVED_SECONDS = 6 * 60 * 60
 _PROGRESS_PATH = os.path.join(DATA_DIR, "library_progress.json")
 _PROGRESS_LOCK = threading.RLock()
 _PROBE_LOCK = threading.Lock()
@@ -375,6 +379,7 @@ class PlaybackManager:
         # episode's preparation.
         self._lock = threading.RLock()
         self._sessions: Dict[str, str] = {}
+        self._served_at: Dict[str, float] = {}
         self._prepare_locks: Dict[str, threading.Lock] = {}
         self._prepare_users: Dict[str, int] = {}
         self.cache_dir = os.path.join(DATA_DIR, "playback_cache")
@@ -410,20 +415,46 @@ class PlaybackManager:
     def _cleanup(self) -> None:
         os.makedirs(self.cache_dir, exist_ok=True)
         cutoff = time.time() - 7 * 24 * 60 * 60
-        stale = []
         try:
-            for entry in os.scandir(self.cache_dir):
-                if entry.is_dir() and entry.stat().st_mtime < cutoff:
-                    stale.append(entry.path)
+            stale = [
+                entry.path for entry in os.scandir(self.cache_dir)
+                if entry.is_dir() and entry.stat().st_mtime < cutoff
+            ]
         except OSError:
             return
-        if not stale:
-            return
-        with self._lock:
-            for path in stale:
-                self._sessions.pop(os.path.basename(path), None)
         for path in stale:
-            shutil.rmtree(path, ignore_errors=True)
+            self._reclaim_cache_dir(path)
+
+    def _reclaim_cache_dir(self, path: str) -> None:
+        """Delete a stale cache directory only if nothing is using it.
+
+        The episode's prepare lock is taken without blocking, so a preparation
+        in flight (including this one) is never disturbed, and the directory is
+        renamed before it is deleted, so a rebuild that lands at the same path
+        keeps its files.
+        """
+        session_id = os.path.basename(path)
+        lock = self._prepare_lock(session_id)
+        try:
+            if not lock.acquire(blocking=False):
+                return
+            try:
+                with self._lock:
+                    served_at = self._served_at.get(session_id)
+                    if served_at is not None and time.time() - served_at < _RECENTLY_SERVED_SECONDS:
+                        return
+                    self._sessions.pop(session_id, None)
+                    self._served_at.pop(session_id, None)
+                detached = f"{path}.stale.{uuid.uuid4().hex[:8]}"
+                try:
+                    os.rename(path, detached)
+                except OSError:
+                    return
+                shutil.rmtree(detached, ignore_errors=True)
+            finally:
+                lock.release()
+        finally:
+            self._drop_prepare_lock(session_id)
 
     def _build_subtitle_assets(
         self,
@@ -432,8 +463,12 @@ class PlaybackManager:
         sidecars: List[str],
         out_dir: str,
         ffmpeg: str,
-    ) -> List[Dict[str, Any]]:
-        """Convert every embedded and sidecar subtitle track into WebVTT in `out_dir`."""
+    ) -> Tuple[List[Dict[str, Any]], List[str]]:
+        """Convert every embedded and sidecar subtitle track into WebVTT in `out_dir`.
+
+        Returns the converted assets and the labels that could not be converted,
+        so a caller can decide whether a partial result is good enough.
+        """
         subtitle_sources = [
             (source, stream, _track_label(stream, f"Subtitle {i + 1}"), _safe_language(str((stream.get("tags") or {}).get("language") or "")))
             for i, stream in enumerate(meta.get("subtitles") or [])
@@ -442,6 +477,7 @@ class PlaybackManager:
             subtitle_sources.append((sidecar, None, os.path.basename(sidecar), ""))
 
         assets: List[Dict[str, Any]] = []
+        failed: List[str] = []
         for sub_index, (sub_source, stream, label, language) in enumerate(subtitle_sources):
             asset = f"subtitle_{sub_index}.vtt"
             command = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", sub_source]
@@ -459,7 +495,8 @@ class PlaybackManager:
                 })
             except Exception as exc:
                 logger.info("Skipping unconvertible subtitle %s: %s", label, exc)
-        return assets
+                failed.append(_hls_text(label))
+        return assets, failed
 
     def _read_playback_meta(self, target_dir: str) -> Optional[Dict[str, Any]]:
         try:
@@ -515,7 +552,15 @@ class PlaybackManager:
         parent = os.path.dirname(target_dir)
         temp_dir = tempfile.mkdtemp(prefix=f"{os.path.basename(target_dir)}.subs.", dir=parent)
         try:
-            assets = self._build_subtitle_assets(source, meta, sidecars, temp_dir, ffmpeg)
+            assets, failed = self._build_subtitle_assets(source, meta, sidecars, temp_dir, ffmpeg)
+            if failed:
+                # Leave the previous tracks and fingerprint in place so the next
+                # play retries instead of serving a hole where a track used to be.
+                logger.warning(
+                    "Keeping the previous subtitle tracks for %s; could not convert %s",
+                    source, ", ".join(failed),
+                )
+                return
             keep = set()
             for asset in assets:
                 os.replace(os.path.join(temp_dir, asset["asset"]), os.path.join(target_dir, asset["asset"]))
@@ -584,7 +629,7 @@ class PlaybackManager:
 
                     subtitle_assets: List[Dict[str, Any]] = self._build_subtitle_assets(
                         source, meta, sidecars, temp_dir, ffmpeg
-                    )
+                    )[0]
 
                     master = ["#EXTM3U", "#EXT-X-VERSION:6", "#EXT-X-INDEPENDENT-SEGMENTS"]
                     audio_tracks = meta.get("audio") or []
@@ -621,6 +666,7 @@ class PlaybackManager:
                         logger.warning("Could not refresh subtitles for %s: %s", source, exc)
             with self._lock:
                 self._sessions[session_id] = target_dir
+                self._served_at[session_id] = time.time()
 
         subtitle_assets = self._subtitle_assets(target_dir)
 
@@ -658,6 +704,8 @@ class PlaybackManager:
             return None
         with self._lock:
             directory = self._sessions.get(session_id)
+            if directory:
+                self._served_at[session_id] = time.time()
         if not directory:
             return None
         target = os.path.realpath(os.path.join(directory, filename))

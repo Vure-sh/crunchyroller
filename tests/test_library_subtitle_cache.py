@@ -42,19 +42,30 @@ class SubtitleCacheTests(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _fake_ffmpeg(self, command, timeout=7200):
-        """Stand in for FFmpeg: write the output file the command asked for."""
+        """Stand in for FFmpeg: write the output file the command asked for.
+
+        For subtitle conversions the last line of the source is carried into the
+        WebVTT, so a test can tell a re-converted track from a stale one.
+        """
         output = command[-1]
         source = command[command.index("-i") + 1]
         if output.endswith(".vtt"):
+            text = ""
+            try:
+                with open(source, encoding="utf-8") as f:
+                    lines = [line.strip() for line in f if line.strip()]
+                text = lines[-1] if lines else ""
+            except OSError:
+                pass
             with open(output, "w", encoding="utf-8") as f:
-                f.write(f"WEBVTT\n\n{os.path.basename(source)}\n")
+                f.write(f"WEBVTT\n\n{text}\n")
         else:
             with open(output, "w", encoding="utf-8") as f:
                 f.write("#EXTM3U\n")
 
-    def _prepare(self):
+    def _prepare(self, converter=None):
         with patch.object(library, "_probe_media", _fake_probe), \
-                patch.object(library, "_run_ffmpeg", self._fake_ffmpeg):
+                patch.object(library, "_run_ffmpeg", converter or self._fake_ffmpeg):
             return self.manager.prepare(self.root, "Ep1.mp4")
 
     def _vtt_text(self, result):
@@ -73,14 +84,14 @@ class SubtitleCacheTests(unittest.TestCase):
         self._write_sidecar("Ep1.srt", "1\n00:00:00,000 --> 00:00:02,000\nORIGINAL\n")
         first = self._prepare()
         self.assertEqual([t["label"] for t in first["subtitle_tracks"]], ["Ep1.srt"])
-        self.assertIn("Ep1.srt", self._vtt_text(first)[0])
+        self.assertIn("ORIGINAL", self._vtt_text(first)[0])
 
         self._write_sidecar("Ep1.srt", "1\n00:00:00,000 --> 00:00:02,000\nEDITED SUBTITLE TEXT\n")
         second = self._prepare()
 
         self.assertEqual(first["session_id"], second["session_id"], "the video cache entry should be reused")
         self.assertEqual(len(second["subtitle_tracks"]), 1)
-        self.assertIn("Ep1.srt", self._vtt_text(second)[0])
+        self.assertIn("EDITED SUBTITLE TEXT", self._vtt_text(second)[0])
 
     def test_added_sidecar_appears(self):
         self._write_sidecar("Ep1.srt", "1\n00:00:00,000 --> 00:00:02,000\nORIGINAL\n")
@@ -121,6 +132,31 @@ class SubtitleCacheTests(unittest.TestCase):
         self._prepare()
 
         self.assertEqual(os.stat(video_playlist).st_mtime_ns, before, "the video playlist should be reused")
+
+    def test_failed_conversion_keeps_the_previous_track_and_retries(self):
+        self._write_sidecar("Ep1.srt", "1\n00:00:00,000 --> 00:00:02,000\nORIGINAL\n")
+        first = self._prepare()
+        working_vtt = self._vtt_text(first)[0]
+        self.assertIn("ORIGINAL", working_vtt)
+
+        self._write_sidecar("Ep1.srt", "1\n00:00:00,000 --> 00:00:02,000\nEDITED SUBTITLE TEXT\n")
+
+        def flaky(command, timeout=7200):
+            if command[-1].endswith(".vtt"):
+                raise RuntimeError("FFmpeg could not read the subtitle right now")
+            return self._fake_ffmpeg(command, timeout)
+
+        second = self._prepare(converter=flaky)
+        self.assertEqual(
+            [t["label"] for t in second["subtitle_tracks"]], ["Ep1.srt"],
+            "a transient conversion failure removed the working track",
+        )
+        self.assertEqual(self._vtt_text(second)[0], working_vtt,
+                         "the previous subtitle should still be served")
+
+        third = self._prepare()
+        self.assertIn("EDITED SUBTITLE TEXT", self._vtt_text(third)[0],
+                      "the refresh should be retried on the next play")
 
     def test_cache_metadata_records_the_sidecar_fingerprint(self):
         self._write_sidecar("Ep1.srt", "1\n00:00:00,000 --> 00:00:02,000\nORIGINAL\n")

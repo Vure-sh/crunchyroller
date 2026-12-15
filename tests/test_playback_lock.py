@@ -140,6 +140,72 @@ class PlaybackLockTests(unittest.TestCase):
             f"segment fetch blocked for {max(latencies) * 1000:.0f}ms during another episode's prepare",
         )
 
+    def _age_session_dir(self, result, days=8):
+        session_dir = self.manager._sessions[result["session_id"]]
+        old = time.time() - days * 24 * 60 * 60
+        os.utime(session_dir, (old, old))
+        return session_dir
+
+    def test_cleanup_keeps_a_session_that_is_being_served(self):
+        with patch.object(library, "_probe_media", _fake_probe), \
+                patch.object(library, "_run_ffmpeg", self._slow_ffmpeg(0.01)):
+            playing = self.manager.prepare(self.root, self.items["Ep1.mp4"])
+
+        session_dir = self._age_session_dir(playing)
+        self.manager._cleanup()
+
+        self.assertTrue(
+            os.path.isfile(os.path.join(session_dir, "master.m3u8")),
+            "cleanup deleted the cache directory of the episode being served",
+        )
+        self.assertIsNotNone(self.manager.get_asset(playing["session_id"], "master.m3u8"))
+
+    def test_cleanup_reclaims_an_episode_nobody_has_served_for_a_while(self):
+        with patch.object(library, "_probe_media", _fake_probe), \
+                patch.object(library, "_run_ffmpeg", self._slow_ffmpeg(0.01)):
+            played = self.manager.prepare(self.root, self.items["Ep1.mp4"])
+
+        session_dir = self._age_session_dir(played)
+        # Nothing has fetched a segment for it in a long time.
+        self.manager._served_at[played["session_id"]] = time.time() - 7 * 24 * 60 * 60
+        self.manager._cleanup()
+
+        self.assertFalse(os.path.isdir(session_dir),
+                         "a cache directory nobody uses must still be reclaimed")
+        self.assertNotIn(played["session_id"], self.manager._sessions)
+        self.assertNotIn(played["session_id"], self.manager._served_at)
+
+    def test_cleanup_does_not_delete_a_directory_rebuilt_at_the_same_path(self):
+        with patch.object(library, "_probe_media", _fake_probe), \
+                patch.object(library, "_run_ffmpeg", self._slow_ffmpeg(0.01)):
+            first = self.manager.prepare(self.root, self.items["Ep1.mp4"])
+
+        session_dir = self._age_session_dir(first)
+        # Nothing is serving it, so cleanup is allowed to reclaim it.
+        self.manager._sessions.clear()
+        self.manager._served_at[first["session_id"]] = time.time() - 7 * 24 * 60 * 60
+
+        real_rmtree = shutil.rmtree
+        rebuilt = {"done": False}
+
+        def racing_rmtree(path, *args, **kwargs):
+            # Another request rebuilds the same episode while cleanup deletes it.
+            if not rebuilt["done"] and str(path).startswith(session_dir):
+                rebuilt["done"] = True
+                os.makedirs(session_dir, exist_ok=True)
+                with open(os.path.join(session_dir, "master.m3u8"), "w", encoding="utf-8") as f:
+                    f.write("#EXTM3U\n")
+            return real_rmtree(path, *args, **kwargs)
+
+        with patch.object(library.shutil, "rmtree", racing_rmtree):
+            self.manager._cleanup()
+
+        self.assertTrue(rebuilt["done"], "the race was not exercised")
+        self.assertTrue(
+            os.path.isfile(os.path.join(session_dir, "master.m3u8")),
+            "cleanup deleted the playlist another request had just rebuilt",
+        )
+
     def test_playlist_serving_does_not_wait_for_another_episode(self):
         with patch.object(library, "_probe_media", _fake_probe), \
                 patch.object(library, "_run_ffmpeg", self._slow_ffmpeg(0.01)):
