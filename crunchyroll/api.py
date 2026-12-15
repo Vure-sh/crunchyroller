@@ -444,6 +444,13 @@ def get_episode(
 
                     android_stream.subtitles.setdefault(k, v)
 
+            # The web stream is only discarded when it had no manifest URL, so its
+            # session is already useless: hand the slot back instead of leaking it.
+
+            if web_stream and web_stream.token and web_stream.token != android_stream.token:
+
+                _release_playback_session(client, clean_id, web_stream)
+
             return android_stream
 
         except Exception as exc:

@@ -52,16 +52,17 @@ ID_ONLY_MANIFEST = """<?xml version="1.0" encoding="utf-8"?>
 
 
 class _FakeResponse:
-    def __init__(self, status_code, text=""):
+    def __init__(self, status_code, text="", json_data=None):
         self.status_code = status_code
         self.text = text
+        self._json = json_data if json_data is not None else {}
 
     def raise_for_status(self):
         if self.status_code >= 400:
             raise RuntimeError(f"HTTP {self.status_code}")
 
     def json(self):
-        return {}
+        return self._json
 
 
 class _FakeClient:
@@ -172,6 +173,38 @@ class AvailableQualityTests(unittest.TestCase):
         _, kwargs = fetch.call_args
         self.assertIs(kwargs.get("purge_on_stream_limit"), False,
                       "a metadata lookup must not purge active streams")
+
+    def test_discarded_web_session_is_released_when_falling_back_to_android(self):
+        # Web answers with a token but no manifest URL, so it is discarded and the
+        # Android TV service is used instead. The web session must not be left open.
+        client = _FakeClient([
+            _FakeResponse(200, json_data={
+                "token": "web-token",
+                "subtitles": {"en-US": {"url": "https://cdn.test/en.ass", "language": "en-US"}},
+            }),
+            _FakeResponse(200, json_data={"url": "https://cdn.test/manifest.mpd", "token": "android-token"}),
+        ])
+        with patch.object(api, "delete_stream") as release, \
+                patch.object(api, "purge_orphan_streams"):
+            stream = api.get_episode(client, "G6VQ0P0PM", purge_on_stream_limit=False)
+
+        # What the downloader gets must not change: the Android stream, with the
+        # web subtitles merged in exactly as before.
+        self.assertEqual(stream.token, "android-token", "the returned stream must stay the Android one")
+        self.assertEqual(stream.manifest_url, "https://cdn.test/manifest.mpd")
+        self.assertIn("en-US", stream.subtitles, "web subtitles must still be merged onto the returned stream")
+        release.assert_called_once_with(client, "G6VQ0P0PM", "web-token")
+
+    def test_a_usable_web_stream_is_not_released_by_get_episode(self):
+        client = _FakeClient([
+            _FakeResponse(200, json_data={"url": "https://cdn.test/web.mpd", "token": "web-token"}),
+        ])
+        with patch.object(api, "delete_stream") as release, \
+                patch.object(api, "purge_orphan_streams"):
+            stream = api.get_episode(client, "G6VQ0P0PM", purge_on_stream_limit=False)
+
+        self.assertEqual(stream.token, "web-token")
+        release.assert_not_called()
 
     def test_stream_limit_purge_is_opt_out_for_playback_fetches(self):
         client = _FakeClient(_stream_limit_responses(2))
