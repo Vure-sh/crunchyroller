@@ -55,10 +55,12 @@ python main.py --gui       # or --browser
 <summary><b>Docker</b> (headless server / NAS) — contributed by <a href="https://github.com/CatChow0">@CatChow0</a></summary>
 
 ```bash
-cp .env.example .env
+cp .env.example .env       # set PUID/PGID here if `id -u` / `id -g` are not 1000
 mkdir -p data downloads    # put your Widevine keys in data/
 docker compose up -d --build
 ```
+
+**Set `PUID`/`PGID` to your own ids before the first start** (`id -u`, `id -g`). They default to 1000, and most NAS boxes are not 1000 (Synology 1026, Unraid 99). The container runs as that user, so if it does not own `data/` and `downloads/` it cannot write: settings look saved and vanish on restart, downloads fail, and playback says it could not prepare. Already running that way? `sudo chown -R "$(id -u):$(id -g)" data downloads`, then `docker compose up -d`.
 
 Open `http://localhost:8000`. Episodes are saved in `DOWNLOAD_DIR`; keep the download folder empty in settings (its picker needs a desktop). To open it from another machine, set `BIND_IP` and `ALLOWED_ORIGINS` in `.env`. **The UI has no login and controls your account: never expose it to the internet without an authenticating reverse proxy.**
 

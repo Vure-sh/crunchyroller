@@ -113,6 +113,49 @@ def _collect_base_urls(rep: ET.Element, adaptation_set: ET.Element) -> List[str]
     return urls
 
 
+def get_video_representation_heights(manifest: ET.Element) -> List[int]:
+    """Return every distinct video height the manifest actually offers, tallest first.
+
+    Crunchyroll only reports real resolutions in the DASH manifest, so callers
+    that want to show or pick a quality read them from here instead of guessing.
+    """
+    periods = [elem for elem in manifest if _clean_tag(elem.tag) == "Period"]
+    containers = periods if periods else [manifest]
+    heights: List[int] = []
+    for container in containers:
+        adaptation_sets = [elem for elem in container if _clean_tag(elem.tag) == "AdaptationSet"]
+        if not adaptation_sets and _clean_tag(container.tag) == "AdaptationSet":
+            adaptation_sets = [container]
+        for adaptation_set in adaptation_sets:
+            reps = [elem for elem in adaptation_set if _clean_tag(elem.tag) == "Representation"]
+            mime = adaptation_set.attrib.get("mimeType", "")
+            content_type = adaptation_set.attrib.get("contentType", "")
+            is_video = (
+                "video" in mime
+                or "video" in content_type
+                or any(
+                    "video" in rep.attrib.get("mimeType", "")
+                    or "video" in rep.attrib.get("contentType", "")
+                    or "height" in rep.attrib
+                    for rep in reps
+                )
+            )
+            if not is_video:
+                continue
+            for rep in reps:
+                try:
+                    height = int(rep.attrib.get("height") or 0)
+                except (TypeError, ValueError):
+                    height = 0
+                if height <= 0:
+                    digits = "".join(filter(str.isdigit, rep.attrib.get("id", "")))
+                    if digits and int(digits) in (240, 360, 480, 720, 1080, 1440, 2160):
+                        height = int(digits)
+                if height > 0:
+                    heights.append(height)
+    return sorted(set(heights), reverse=True)
+
+
 def get_available_cdn_mirrors(adaptation_set: ET.Element) -> List[str]:
     """Return all unique CDN BaseURL prefixes declared in an AdaptationSet."""
     mirrors: List[str] = []

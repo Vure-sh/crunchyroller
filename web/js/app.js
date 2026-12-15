@@ -745,7 +745,7 @@ async function playLibraryItem(itemId) {
   const panel = libraryElement('library-player-panel');
   if (panel) {
     panel.style.display = 'block';
-    panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    panel.scrollIntoView({ behavior: scrollBehaviorForUi(), block: 'start' });
   }
   const series = libraryElement('library-player-series');
   const title = libraryElement('library-player-title');
@@ -849,6 +849,11 @@ function getUiMode() {
     if (saved === 'perf' || saved === 'default') return saved;
   } catch (e) {}
   return prefersReducedMotion() ? 'perf' : 'default';
+}
+// Perf mode must not animate, and an explicit 'smooth' overrides the
+// scroll-behavior CSS, so callers ask here instead of hardcoding it.
+function scrollBehaviorForUi() {
+  return getUiMode() === 'perf' ? 'auto' : 'smooth';
 }
 function applyUiMode(mode, save) {
   const perf = mode === 'perf';
@@ -2299,7 +2304,7 @@ async function fetchUrl(overrideUrls = null, appendMode = false) {
 
     const treeEl = document.getElementById('tree');
     if (treeEl) {
-      treeEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      treeEl.scrollIntoView({ behavior: scrollBehaviorForUi(), block: 'nearest' });
     }
   } catch (err) {
     toast('fetch error: ' + err.message, 'err');
