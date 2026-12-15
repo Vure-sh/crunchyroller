@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import glob
 import hashlib
 import json
@@ -330,24 +331,204 @@ def _hls_text(value: str) -> str:
     return value[:120] or "Track"
 
 
+def _collect_sidecars(source: str, library_root: str) -> List[str]:
+    """Sidecar subtitle files next to the video, deduplicated and inside the library."""
+    candidates = []
+    for ext in SUBTITLE_EXTENSIONS:
+        candidates.extend(glob.glob(os.path.splitext(source)[0] + ".*" + ext))
+        direct = os.path.splitext(source)[0] + ext
+        if os.path.isfile(direct):
+            candidates.append(direct)
+    sidecars: List[str] = []
+    seen = set()
+    for sidecar in sorted(set(candidates)):
+        real_sidecar = os.path.realpath(sidecar)
+        try:
+            inside_library = os.path.commonpath((library_root, real_sidecar)) == library_root
+        except ValueError:
+            inside_library = False
+        if (not os.path.islink(sidecar) and inside_library
+                and real_sidecar != os.path.realpath(source) and real_sidecar not in seen):
+            seen.add(real_sidecar)
+            sidecars.append(sidecar)
+    return sidecars
+
+
+def _sidecar_fingerprint(sidecars: List[str]) -> str:
+    """Identify the sidecar subtitle set so edits and additions invalidate the cache."""
+    parts = []
+    for sidecar in sidecars:
+        try:
+            stat = os.stat(sidecar)
+            parts.append(f"{os.path.basename(sidecar)}:{stat.st_size}:{stat.st_mtime_ns}")
+        except OSError:
+            parts.append(f"{os.path.basename(sidecar)}:missing")
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
 class PlaybackManager:
     """Create cached HLS assets and expose only assets from active player sessions."""
 
     def __init__(self) -> None:
+        # Guards the session registry and the per-episode prepare locks. It is never
+        # held while FFmpeg runs, so serving one episode never waits on another
+        # episode's preparation.
         self._lock = threading.RLock()
         self._sessions: Dict[str, str] = {}
+        self._prepare_locks: Dict[str, threading.Lock] = {}
+        self._prepare_users: Dict[str, int] = {}
         self.cache_dir = os.path.join(DATA_DIR, "playback_cache")
+
+    def _prepare_lock(self, session_id: str) -> threading.Lock:
+        """The lock that serializes preparations of one episode, and only that episode."""
+        with self._lock:
+            lock = self._prepare_locks.get(session_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._prepare_locks[session_id] = lock
+            self._prepare_users[session_id] = self._prepare_users.get(session_id, 0) + 1
+            return lock
+
+    def _drop_prepare_lock(self, session_id: str) -> None:
+        with self._lock:
+            users = self._prepare_users.get(session_id, 0) - 1
+            if users > 0:
+                self._prepare_users[session_id] = users
+            else:
+                self._prepare_users.pop(session_id, None)
+                self._prepare_locks.pop(session_id, None)
+
+    @contextlib.contextmanager
+    def _prepare_slot(self, session_id: str):
+        lock = self._prepare_lock(session_id)
+        try:
+            with lock:
+                yield
+        finally:
+            self._drop_prepare_lock(session_id)
 
     def _cleanup(self) -> None:
         os.makedirs(self.cache_dir, exist_ok=True)
         cutoff = time.time() - 7 * 24 * 60 * 60
+        stale = []
         try:
             for entry in os.scandir(self.cache_dir):
                 if entry.is_dir() and entry.stat().st_mtime < cutoff:
-                    shutil.rmtree(entry.path, ignore_errors=True)
-                    self._sessions.pop(entry.name, None)
+                    stale.append(entry.path)
+        except OSError:
+            return
+        if not stale:
+            return
+        with self._lock:
+            for path in stale:
+                self._sessions.pop(os.path.basename(path), None)
+        for path in stale:
+            shutil.rmtree(path, ignore_errors=True)
+
+    def _build_subtitle_assets(
+        self,
+        source: str,
+        meta: Dict[str, Any],
+        sidecars: List[str],
+        out_dir: str,
+        ffmpeg: str,
+    ) -> List[Dict[str, Any]]:
+        """Convert every embedded and sidecar subtitle track into WebVTT in `out_dir`."""
+        subtitle_sources = [
+            (source, stream, _track_label(stream, f"Subtitle {i + 1}"), _safe_language(str((stream.get("tags") or {}).get("language") or "")))
+            for i, stream in enumerate(meta.get("subtitles") or [])
+        ]
+        for sidecar in sidecars:
+            subtitle_sources.append((sidecar, None, os.path.basename(sidecar), ""))
+
+        assets: List[Dict[str, Any]] = []
+        for sub_index, (sub_source, stream, label, language) in enumerate(subtitle_sources):
+            asset = f"subtitle_{sub_index}.vtt"
+            command = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", sub_source]
+            if stream is not None:
+                command.extend(["-map", f"0:{stream['index']}"])
+            else:
+                command.extend(["-map", "0:s:0"])
+            command.extend(["-c:s", "webvtt", "-f", "webvtt", os.path.join(out_dir, asset)])
+            try:
+                _run_ffmpeg(command, timeout=600)
+                assets.append({
+                    "label": _hls_text(label),
+                    "language": language,
+                    "asset": asset,
+                })
+            except Exception as exc:
+                logger.info("Skipping unconvertible subtitle %s: %s", label, exc)
+        return assets
+
+    def _read_playback_meta(self, target_dir: str) -> Optional[Dict[str, Any]]:
+        try:
+            with open(os.path.join(target_dir, "playback.json"), "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _write_playback_meta(
+        self,
+        out_dir: str,
+        subtitle_assets: List[Dict[str, Any]],
+        sidecar_fingerprint: str,
+    ) -> None:
+        payload = {"subtitle_tracks": subtitle_assets, "sidecar_fingerprint": sidecar_fingerprint}
+        path = os.path.join(out_dir, "playback.json")
+        temp_path = f"{path}.tmp"
+        with open(temp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(temp_path, path)
+
+    def _subtitle_assets(self, target_dir: str) -> List[Dict[str, Any]]:
+        stored = self._read_playback_meta(target_dir)
+        if stored is not None:
+            tracks = stored.get("subtitle_tracks")
+            if isinstance(tracks, list):
+                return [track for track in tracks if isinstance(track, dict) and track.get("asset")]
+        assets: List[Dict[str, Any]] = []
+        try:
+            for name in os.listdir(target_dir):
+                match = re.fullmatch(r"subtitle_(\d+)\.vtt", name)
+                if match:
+                    assets.append({"label": f"Subtitle {int(match.group(1)) + 1}", "language": "", "asset": name})
         except OSError:
             pass
+        return assets
+
+    def _refresh_subtitles(
+        self,
+        target_dir: str,
+        source: str,
+        meta: Dict[str, Any],
+        sidecars: List[str],
+        sidecar_fingerprint: str,
+        ffmpeg: str,
+    ) -> None:
+        """Re-convert only the subtitle tracks when the sidecar set changed.
+
+        The video and audio assets are kept, so editing or adding a sidecar
+        subtitle does not re-encode the episode.
+        """
+        parent = os.path.dirname(target_dir)
+        temp_dir = tempfile.mkdtemp(prefix=f"{os.path.basename(target_dir)}.subs.", dir=parent)
+        try:
+            assets = self._build_subtitle_assets(source, meta, sidecars, temp_dir, ffmpeg)
+            keep = set()
+            for asset in assets:
+                os.replace(os.path.join(temp_dir, asset["asset"]), os.path.join(target_dir, asset["asset"]))
+                keep.add(asset["asset"])
+            for name in os.listdir(target_dir):
+                if re.fullmatch(r"subtitle_\d+\.vtt", name) and name not in keep:
+                    try:
+                        os.remove(os.path.join(target_dir, name))
+                    except OSError:
+                        pass
+            self._write_playback_meta(target_dir, assets, sidecar_fingerprint)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
     def prepare(self, root: str, item_id: str) -> Dict[str, Any]:
         source = resolve_library_path(root, item_id)
@@ -362,8 +543,10 @@ class PlaybackManager:
         ).hexdigest()[:32]
         target_dir = os.path.join(self.cache_dir, session_id)
         ffmpeg = find_ffmpeg()
+        sidecars = _collect_sidecars(source, library_root)
+        sidecar_fingerprint = _sidecar_fingerprint(sidecars)
 
-        with self._lock:
+        with self._prepare_slot(session_id):
             self._cleanup()
             if not os.path.isfile(os.path.join(target_dir, "master.m3u8")):
                 parent = os.path.dirname(target_dir)
@@ -399,47 +582,9 @@ class PlaybackManager:
                         ]
                         _run_ffmpeg(audio_cmd)
 
-                    subtitle_assets: List[Dict[str, Any]] = []
-                    subtitle_sources = [
-                        (source, stream, _track_label(stream, f"Subtitle {i + 1}"), _safe_language(str((stream.get("tags") or {}).get("language") or "")))
-                        for i, stream in enumerate(meta.get("subtitles") or [])
-                    ]
-                    sidecars = []
-                    for ext in SUBTITLE_EXTENSIONS:
-                        sidecars.extend(glob.glob(os.path.splitext(source)[0] + ".*" + ext))
-                        direct = os.path.splitext(source)[0] + ext
-                        if os.path.isfile(direct):
-                            sidecars.append(direct)
-                    seen_sidecars = set()
-                    for sidecar in sorted(set(sidecars)):
-                        real_sidecar = os.path.realpath(sidecar)
-                        try:
-                            inside_library = os.path.commonpath((library_root, real_sidecar)) == library_root
-                        except ValueError:
-                            inside_library = False
-                        if (not os.path.islink(sidecar) and inside_library
-                                and real_sidecar != os.path.realpath(source) and real_sidecar not in seen_sidecars):
-                            seen_sidecars.add(real_sidecar)
-                            label = os.path.basename(sidecar)
-                            subtitle_sources.append((sidecar, None, label, ""))
-
-                    for sub_index, (sub_source, stream, label, language) in enumerate(subtitle_sources):
-                        asset = f"subtitle_{sub_index}.vtt"
-                        command = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", sub_source]
-                        if stream is not None:
-                            command.extend(["-map", f"0:{stream['index']}"])
-                        else:
-                            command.extend(["-map", "0:s:0"])
-                        command.extend(["-c:s", "webvtt", "-f", "webvtt", os.path.join(temp_dir, asset)])
-                        try:
-                            _run_ffmpeg(command, timeout=600)
-                            subtitle_assets.append({
-                                "label": _hls_text(label),
-                                "language": language,
-                                "asset": asset,
-                            })
-                        except Exception as exc:
-                            logger.info("Skipping unconvertible subtitle %s: %s", label, exc)
+                    subtitle_assets: List[Dict[str, Any]] = self._build_subtitle_assets(
+                        source, meta, sidecars, temp_dir, ffmpeg
+                    )
 
                     master = ["#EXTM3U", "#EXT-X-VERSION:6", "#EXT-X-INDEPENDENT-SEGMENTS"]
                     audio_tracks = meta.get("audio") or []
@@ -458,8 +603,7 @@ class PlaybackManager:
                         master.extend(["#EXT-X-STREAM-INF:BANDWIDTH=12000000", "video.m3u8"])
                     with open(os.path.join(temp_dir, "master.m3u8"), "w", encoding="utf-8", newline="\n") as f:
                         f.write("\n".join(master) + "\n")
-                    with open(os.path.join(temp_dir, "playback.json"), "w", encoding="utf-8") as f:
-                        json.dump({"subtitle_tracks": subtitle_assets}, f, ensure_ascii=False)
+                    self._write_playback_meta(temp_dir, subtitle_assets, sidecar_fingerprint)
                     if os.path.isdir(target_dir):
                         shutil.rmtree(target_dir, ignore_errors=True)
                     os.replace(temp_dir, target_dir)
@@ -467,16 +611,18 @@ class PlaybackManager:
                     shutil.rmtree(temp_dir, ignore_errors=True)
                     raise
             else:
-                try:
-                    with open(os.path.join(target_dir, "playback.json"), "r", encoding="utf-8") as f:
-                        subtitle_assets = json.load(f).get("subtitle_tracks", [])
-                except (OSError, ValueError, AttributeError):
-                    subtitle_assets = []
-                    for name in os.listdir(target_dir):
-                        match = re.fullmatch(r"subtitle_(\d+)\.vtt", name)
-                        if match:
-                            subtitle_assets.append({"label": f"Subtitle {int(match.group(1)) + 1}", "language": "", "asset": name})
-            self._sessions[session_id] = target_dir
+                stored = self._read_playback_meta(target_dir)
+                if stored is None or stored.get("sidecar_fingerprint") != sidecar_fingerprint:
+                    try:
+                        self._refresh_subtitles(
+                            target_dir, source, meta, sidecars, sidecar_fingerprint, ffmpeg
+                        )
+                    except Exception as exc:
+                        logger.warning("Could not refresh subtitles for %s: %s", source, exc)
+            with self._lock:
+                self._sessions[session_id] = target_dir
+
+        subtitle_assets = self._subtitle_assets(target_dir)
 
         return {
             "session_id": session_id,
@@ -512,19 +658,19 @@ class PlaybackManager:
             return None
         with self._lock:
             directory = self._sessions.get(session_id)
-            if not directory:
+        if not directory:
+            return None
+        target = os.path.realpath(os.path.join(directory, filename))
+        try:
+            if os.path.commonpath((os.path.realpath(directory), target)) != os.path.realpath(directory):
                 return None
-            target = os.path.realpath(os.path.join(directory, filename))
-            try:
-                if os.path.commonpath((os.path.realpath(directory), target)) != os.path.realpath(directory):
-                    return None
-            except ValueError:
-                return None
-            if not os.path.isfile(target):
-                return None
-            extension = os.path.splitext(target)[1].lower()
-            mime = HLS_MIME_TYPES.get(extension, "application/octet-stream")
-            return target, mime
+        except ValueError:
+            return None
+        if not os.path.isfile(target):
+            return None
+        extension = os.path.splitext(target)[1].lower()
+        mime = HLS_MIME_TYPES.get(extension, "application/octet-stream")
+        return target, mime
 
 
 PLAYBACK_MANAGER = PlaybackManager()
