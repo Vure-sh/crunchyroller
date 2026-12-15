@@ -1,5 +1,6 @@
 import json
 import logging
+import threading
 import time
 from typing import List, Optional, Tuple, Dict, Any
 
@@ -788,27 +789,59 @@ def get_season_episodes(
     return episodes
 
 
+QUALITY_FALLBACK = ["1080p", "720p", "480p", "360p"]
+_QUALITY_CACHE: Dict[Tuple[str, str], Tuple[float, List[str]]] = {}
+_QUALITY_CACHE_LOCK = threading.Lock()
+_QUALITY_CACHE_TTL = 6 * 60 * 60
+
+
 def get_available_qualities(
     client: CrunchyrollHttpClient,
     content_id: str,
     audio_locale: str = "ja-JP",
 ) -> List[str]:
-    """Fetch available video qualities for a content ID."""
+    """Return the video resolutions this episode's own manifest offers.
+
+    Crunchyroll only reports real resolutions in the playback manifest, so this
+    opens one playback session for the episode, reads the video AdaptationSet's
+    Representation heights, and caches the answer so repeated lookups (the UI
+    fetches episode metadata more than once) do not open another session.
+    QUALITY_FALLBACK is used only when the manifest genuinely cannot be read.
+    """
+    key = (str(content_id).strip(), str(audio_locale or ""))
+    now = time.time()
+    with _QUALITY_CACHE_LOCK:
+        cached = _QUALITY_CACHE.get(key)
+        if cached and cached[0] > now:
+            return list(cached[1])
+
+    qualities = _fetch_manifest_qualities(client, key[0])
+    if qualities:
+        with _QUALITY_CACHE_LOCK:
+            _QUALITY_CACHE[key] = (now + _QUALITY_CACHE_TTL, list(qualities))
+        return qualities
+    return list(QUALITY_FALLBACK)
+
+
+def _fetch_manifest_qualities(client: CrunchyrollHttpClient, content_id: str) -> List[str]:
+    """Read the real video heights out of an episode's DASH manifest."""
     try:
-        from .mpd import get_playback_stream
-        stream = get_playback_stream(client, content_id, audio_locale, "en-US")
-        if stream and stream.video_set:
-            qualities = []
-            for rep in stream.video_set.iterchildren():
-                if rep.tag.endswith("Representation"):
-                    height = rep.get("height")
-                    if height:
-                        qualities.append(f"{height}p")
-            # Deduplicate and sort
-            return sorted(set(qualities), key=lambda x: int(x.replace("p", "")), reverse=True)
-    except Exception as e:
-        logger.warning("Could not fetch qualities for %s: %s", content_id, e)
-    return ["1080p", "720p", "480p", "360p"]  # Fallback defaults
+        from .mpd import get_video_representation_heights, parse_manifest
+
+        stream = get_episode(client, content_id, playback_id=content_id)
+        manifest_url = str(getattr(stream, "manifest_url", "") or "").strip() if stream else ""
+        if not manifest_url:
+            logger.warning("Playback response for %s carried no manifest URL; using fallback qualities", content_id)
+            return []
+        manifest = parse_manifest(client, manifest_url)
+        heights = get_video_representation_heights(manifest)
+        if not heights:
+            logger.warning("Manifest for %s lists no video representations; using fallback qualities", content_id)
+            return []
+        return [f"{height}p" for height in heights]
+    except Exception as exc:
+        logger.warning("Could not read available qualities for %s: %s", content_id, exc)
+        return []
 
 
 def get_series(
