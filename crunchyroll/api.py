@@ -257,6 +257,8 @@ def get_episode(
 
     queue: int = 0,
 
+    purge_on_stream_limit: bool = True,
+
 ) -> PlaybackStream:
 
     """Grab a stream URL and token with multi-language subtitle preservation."""
@@ -293,7 +295,7 @@ def get_episode(
 
         response = client.do_request("GET", web_url)
 
-        if _is_stream_limit_response(response):
+        if _is_stream_limit_response(response) and purge_on_stream_limit:
 
             print("[playback] Stream limit detected (3002) during web playback request; auto-purging orphaned sessions...", flush=True)
 
@@ -389,7 +391,7 @@ def get_episode(
 
             response = client.do_request("GET", android_url, headers=android_headers)
 
-            if _is_stream_limit_response(response):
+            if _is_stream_limit_response(response) and purge_on_stream_limit:
 
                 print("[playback] Stream limit detected (3002) during Android TV request; auto-purging orphaned sessions...", flush=True)
 
@@ -824,11 +826,20 @@ def get_available_qualities(
 
 
 def _fetch_manifest_qualities(client: CrunchyrollHttpClient, content_id: str) -> List[str]:
-    """Read the real video heights out of an episode's DASH manifest."""
+    """Read the real video heights out of an episode's DASH manifest.
+
+    Reading the manifest means opening a playback session, so the session is
+    always given back: a metadata lookup must never hold a stream slot, and it
+    must never purge the account's other sessions either (that would kill an
+    active download), so the stream-limit purge stays off for this path.
+    """
+    stream: Optional[PlaybackStream] = None
     try:
         from .mpd import get_video_representation_heights, parse_manifest
 
-        stream = get_episode(client, content_id, playback_id=content_id)
+        stream = get_episode(
+            client, content_id, playback_id=content_id, purge_on_stream_limit=False
+        )
         manifest_url = str(getattr(stream, "manifest_url", "") or "").strip() if stream else ""
         if not manifest_url:
             logger.warning("Playback response for %s carried no manifest URL; using fallback qualities", content_id)
@@ -842,6 +853,21 @@ def _fetch_manifest_qualities(client: CrunchyrollHttpClient, content_id: str) ->
     except Exception as exc:
         logger.warning("Could not read available qualities for %s: %s", content_id, exc)
         return []
+    finally:
+        _release_playback_session(client, content_id, stream)
+
+
+def _release_playback_session(
+    client: CrunchyrollHttpClient, content_id: str, stream: Optional[PlaybackStream]
+) -> None:
+    """Hand a playback session back instead of leaving it to expire."""
+    token = str(getattr(stream, "token", "") or "").strip() if stream else ""
+    if not token:
+        return
+    try:
+        delete_stream(client, content_id, token)
+    except Exception as exc:
+        logger.debug("Could not release playback session for %s: %s", content_id, exc)
 
 
 def get_series(

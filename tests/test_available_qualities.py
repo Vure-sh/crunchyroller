@@ -51,6 +51,33 @@ ID_ONLY_MANIFEST = """<?xml version="1.0" encoding="utf-8"?>
 """
 
 
+class _FakeResponse:
+    def __init__(self, status_code, text=""):
+        self.status_code = status_code
+        self.text = text
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def json(self):
+        return {}
+
+
+class _FakeClient:
+    def __init__(self, responses):
+        self._responses = list(responses)
+
+    def do_request(self, method, url, headers=None, **kwargs):
+        if self._responses:
+            return self._responses.pop(0)
+        return _FakeResponse(500, "")
+
+
+def _stream_limit_responses(count):
+    return [_FakeResponse(403, '{"error": "KAT-3002"}') for _ in range(count)]
+
+
 class ManifestHeightTests(unittest.TestCase):
     def test_reads_heights_from_the_video_adaptation_set(self):
         heights = mpd.get_video_representation_heights(ET.fromstring(VIDEO_MANIFEST))
@@ -72,8 +99,8 @@ class AvailableQualityTests(unittest.TestCase):
     def tearDown(self):
         api._QUALITY_CACHE.clear()
 
-    def _stream(self, manifest_url="https://example.test/manifest.mpd"):
-        return PlaybackStream(manifest_url=manifest_url)
+    def _stream(self, manifest_url="https://example.test/manifest.mpd", token=""):
+        return PlaybackStream(manifest_url=manifest_url, token=token)
 
     def test_lists_the_real_resolutions(self):
         with patch.object(api, "get_episode", return_value=self._stream()) as fetch, \
@@ -106,6 +133,63 @@ class AvailableQualityTests(unittest.TestCase):
             api.get_available_qualities(object(), "G6VQ0P0PM", "ja-JP")
 
         self.assertEqual(fetch.call_count, 1, "a repeated lookup should not open another playback session")
+
+    def test_playback_session_is_released_after_the_lookup(self):
+        released = []
+
+        def fake_delete(client, content_id, token):
+            released.append((content_id, token))
+            return True
+
+        with patch.object(api, "get_episode", return_value=self._stream(token="tok-123")), \
+                patch.object(mpd, "parse_manifest", return_value=ET.fromstring(VIDEO_MANIFEST)), \
+                patch.object(api, "delete_stream", side_effect=fake_delete):
+            api.get_available_qualities(object(), "G6VQ0P0PM", "ja-JP")
+
+        self.assertEqual(released, [("G6VQ0P0PM", "tok-123")],
+                         "the metadata lookup must give its playback slot back")
+
+    def test_playback_session_is_released_even_when_the_manifest_fails(self):
+        released = []
+
+        def fake_delete(client, content_id, token):
+            released.append((content_id, token))
+            return True
+
+        with patch.object(api, "get_episode", return_value=self._stream(token="tok-456")), \
+                patch.object(mpd, "parse_manifest", side_effect=RuntimeError("manifest exploded")), \
+                patch.object(api, "delete_stream", side_effect=fake_delete):
+            qualities = api.get_available_qualities(object(), "G6VQ0P0PM", "ja-JP")
+
+        self.assertEqual(qualities, api.QUALITY_FALLBACK)
+        self.assertEqual(released, [("G6VQ0P0PM", "tok-456")])
+
+    def test_lookup_does_not_purge_other_streams(self):
+        with patch.object(api, "get_episode", return_value=self._stream()) as fetch, \
+                patch.object(mpd, "parse_manifest", return_value=ET.fromstring(VIDEO_MANIFEST)):
+            api.get_available_qualities(object(), "G6VQ0P0PM", "ja-JP")
+
+        _, kwargs = fetch.call_args
+        self.assertIs(kwargs.get("purge_on_stream_limit"), False,
+                      "a metadata lookup must not purge active streams")
+
+    def test_stream_limit_purge_is_opt_out_for_playback_fetches(self):
+        client = _FakeClient(_stream_limit_responses(2))
+        with patch.object(api, "purge_orphan_streams") as purge, \
+                patch.object(api.time, "sleep"):
+            with self.assertRaises(Exception) as raised:
+                api.get_episode(client, "G6VQ0P0PM", purge_on_stream_limit=False)
+        self.assertNotIsInstance(raised.exception, TypeError,
+                                 "get_episode must accept purge_on_stream_limit")
+        purge.assert_not_called()
+
+    def test_stream_limit_purge_still_runs_by_default(self):
+        client = _FakeClient(_stream_limit_responses(2))
+        with patch.object(api, "purge_orphan_streams") as purge, \
+                patch.object(api.time, "sleep"):
+            with self.assertRaises(Exception):
+                api.get_episode(client, "G6VQ0P0PM")
+        purge.assert_called()
 
     def test_different_episodes_are_not_shared(self):
         with patch.object(api, "get_episode", return_value=self._stream()) as fetch, \
