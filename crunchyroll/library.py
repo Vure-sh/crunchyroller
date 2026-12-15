@@ -627,9 +627,14 @@ class PlaybackManager:
                         ]
                         _run_ffmpeg(audio_cmd)
 
-                    subtitle_assets: List[Dict[str, Any]] = self._build_subtitle_assets(
+                    subtitle_assets, failed_subtitles = self._build_subtitle_assets(
                         source, meta, sidecars, temp_dir, ffmpeg
-                    )[0]
+                    )
+                    if failed_subtitles:
+                        logger.warning(
+                            "Subtitle conversion for %s was incomplete (%s); the next play will retry",
+                            source, ", ".join(failed_subtitles),
+                        )
 
                     master = ["#EXTM3U", "#EXT-X-VERSION:6", "#EXT-X-INDEPENDENT-SEGMENTS"]
                     audio_tracks = meta.get("audio") or []
@@ -648,7 +653,11 @@ class PlaybackManager:
                         master.extend(["#EXT-X-STREAM-INF:BANDWIDTH=12000000", "video.m3u8"])
                     with open(os.path.join(temp_dir, "master.m3u8"), "w", encoding="utf-8", newline="\n") as f:
                         f.write("\n".join(master) + "\n")
-                    self._write_playback_meta(temp_dir, subtitle_assets, sidecar_fingerprint)
+                    # Recording the fingerprint would tell the next play there is
+                    # nothing to redo, so only commit it once every track converted.
+                    self._write_playback_meta(
+                        temp_dir, subtitle_assets, "" if failed_subtitles else sidecar_fingerprint
+                    )
                     if os.path.isdir(target_dir):
                         shutil.rmtree(target_dir, ignore_errors=True)
                     os.replace(temp_dir, target_dir)

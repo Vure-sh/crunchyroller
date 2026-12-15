@@ -158,6 +158,26 @@ class SubtitleCacheTests(unittest.TestCase):
         self.assertIn("EDITED SUBTITLE TEXT", self._vtt_text(third)[0],
                       "the refresh should be retried on the next play")
 
+    def test_incomplete_first_conversion_is_retried_on_the_next_play(self):
+        self._write_sidecar("Ep1.srt", "1\n00:00:00,000 --> 00:00:02,000\nORIGINAL\n")
+
+        def flaky(command, timeout=7200):
+            if command[-1].endswith(".vtt"):
+                raise RuntimeError("FFmpeg could not read the subtitle right now")
+            return self._fake_ffmpeg(command, timeout)
+
+        # Cold cache: the video is built, the subtitle conversion fails.
+        first = self._prepare(converter=flaky)
+        self.assertEqual(first["subtitle_tracks"], [])
+
+        # FFmpeg works again on the next play, which must not be skipped as cached.
+        second = self._prepare()
+        self.assertEqual(
+            [t["label"] for t in second["subtitle_tracks"]], ["Ep1.srt"],
+            "an incomplete first conversion was recorded as done",
+        )
+        self.assertIn("ORIGINAL", self._vtt_text(second)[0])
+
     def test_cache_metadata_records_the_sidecar_fingerprint(self):
         self._write_sidecar("Ep1.srt", "1\n00:00:00,000 --> 00:00:02,000\nORIGINAL\n")
         result = self._prepare()
